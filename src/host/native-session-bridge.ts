@@ -1,4 +1,5 @@
 import { externalTurnMessage, type CodingNsBackgroundTurn } from './cli-adapters/background-turn.js'
+import { assertHistoryHost, maintainNativeHistory } from './cli-adapters/history-maintenance.js'
 import { randomUUID } from 'node:crypto'
 import { createSessionActivator, type SessionActivationController } from '../dsh-capabilities/host/session-activation-adapter.js'
 import { resolveHostModelCatalogReader } from '../dsh-capabilities/host/model-catalog-adapter.js'
@@ -169,6 +170,11 @@ export interface CodingNsNativeSessionBridge {
   /** Queue existing output through the native inbox. */
   enqueueExternalTurn?(turn: CodingNsBackgroundTurn): boolean
   readonly available: boolean
+  /** Version-pinned idle admission for historical lifecycle batches. */
+  historyTitle?(sessionId: string): string | undefined
+  renameHistoryTitle?(sessionId: string, title: string): void
+  assertHistoryWritable?(): void
+  maintainHistory?<T>(sessionId: string, task: () => Promise<T>): Promise<T>
   /** 当前 Host 是否提供可接收 Session 事件的事件总线。 */
   readonly supportsEvents: boolean
   readonly store: CodingNsNativeSessionStore | undefined
@@ -186,6 +192,8 @@ export interface CodingNsNativeSessionBridge {
   listRemote(signal?: AbortSignal): Promise<readonly unknown[]>
   /** 创建或采用一个 DSH 原生会话。 */
   ensure(sessionId: string, cwd?: string): Promise<string | null>
+  ensureHistoryWorkspace?(cwd: string): Promise<void>
+  attachHistoryWorkspace?(sessionId: string, cwd: string): Promise<void>
   /** 等待 DSH 原生持久化监听器完成当前会话的检查点。 */
   flush(sessionId: string): Promise<void>
   /**
@@ -242,7 +250,7 @@ export function createCodingNsNativeSessionBridge(ctx: Context, dshVersion?: str
   const workspaceControllerValue: unknown = ctx.get('workspaceController')
   const store = isSessionStore(storeValue) ? storeValue : undefined
   const controller = isSessionController(controllerValue) ? controllerValue : undefined
-  const activationController = dshVersion === undefined ? controller
+  const activationController = () => dshVersion === undefined ? (isSessionController(ctx.get('sessionController')) ? ctx.get('sessionController') as CodingNsNativeSessionController : undefined)
     : createDshCapabilityRegistry(dshVersion, 'host', ctx).getProfile(ctx).capabilities.get('session.activation')?.value as SessionActivationController | undefined
   const workspaceController = isWorkspaceController(workspaceControllerValue) ? workspaceControllerValue : undefined
   const attachments = readNativeAttachmentStore(ctx)
@@ -749,10 +757,29 @@ export function createCodingNsNativeSessionBridge(ctx: Context, dshVersion?: str
     }
   }
 
+  // DSH canonicalizes the path and reuses an existing workspace, preserving its title.
+  async function historyWorkspace(cwd: string) {
+    const registry = ctx.get('workspaceRegistry') as {create(path:string):Promise<{attachSession(id:string):Promise<void>}>} | undefined
+    if (!registry?.create) throw new Error('DSH 工作区服务尚未就绪')
+    return registry.create(cwd)
+  }
+
   return {
     get available() {
       return store !== undefined || controller !== undefined || currentWorkspaceController() !== undefined
     },
+    historyTitle(sessionId) {
+      const titles = ctx.get('sessionTitle') as {get(session:unknown):{title:string}|undefined} | undefined
+      return titles?.get((nativeAgent(ctx,sessionId) as {session:unknown}).session)?.title
+    },
+    renameHistoryTitle(sessionId, title) {
+      const titles = ctx.get('sessionTitle') as {rename(session:unknown,title:string):unknown} | undefined
+      const agent = nativeAgent(ctx,sessionId) as {session?:unknown} | undefined
+      if (!titles || !agent?.session) throw new Error('DSH 无法设置历史会话标题')
+      titles.rename(agent.session,title)
+    },
+    assertHistoryWritable() { assertHistoryHost(dshVersion) },
+    maintainHistory(sessionId, task) { return maintainNativeHistory(nativeAgent(ctx,sessionId),dshVersion,task) },
     supportsEvents: on !== undefined,
     store,
     get controller() {
@@ -791,6 +818,11 @@ export function createCodingNsNativeSessionBridge(ctx: Context, dshVersion?: str
       return this.list()
     },
     ensure: createSessionActivator(store, activationController),
+    async ensureHistoryWorkspace(cwd) { await historyWorkspace(cwd) },
+    async attachHistoryWorkspace(sessionId, cwd) {
+      const workspace = await historyWorkspace(cwd)
+      await workspace.attachSession(sessionId)
+    },
     async flush(sessionId) {
       const session = store?.get(sessionId)
       if (session === undefined || store?.flush === undefined) return

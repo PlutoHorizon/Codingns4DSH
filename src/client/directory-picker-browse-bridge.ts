@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react'
+import { CODINGNS_DSH_VERSION_GLOBAL, isDshVersionAtLeast } from '../shared/contracts/version.js'
 
 /**
  * DSH >=0.2.3-alpha.4 网页目录选择器桥接器。
@@ -10,12 +11,8 @@ import type { ReactNode } from 'react'
  *
  * Codingns4DSH 通过 `dsh.bundle.patch` 停用了 `directory-picker-auto` 以把本机
  * 选择器固定在网页浏览框（保留 PeerHost 远程 HOST 标签页）。因此这里在浏览器侧做
- * 纯结构探测：只要 `directory.browser.web` Factory 存在且尚无其他插件注册统一的
- * `directory.browser` Factory，就注册 `directory.browser` 并占据三个工作区
- * `directoryFlow` 插槽，把选择流程转发给 `directory.browser.web`。
- *
- * 在 DSH <=0.2.3-alpha.3 上，`ui-directory-picker-browse` 不注册
- * `directory.browser.web` Factory，且直接占据三个插槽，本桥接器自动不介入。
+ * 统一注册。rc.1 的公开 slots 服务没有内部 SlotCore 的查询接口，冲突由
+ * registerFactory 拒绝。旧版 browse 自己占槽，已知旧版本不重复注册。
  */
 
 const WEB_FACTORY_NAME = 'directory.browser.web'
@@ -68,11 +65,14 @@ function BrowseDirectoryFlowOutlet(props: DirectoryFlowProps): ReactNode {
 /**
  * 安装 0.2.3-alpha.4+ 目录选择器桥接器；旧版 DSH 上返回空清理函数。
  */
-export function installDirectoryPickerBrowseBridge(rawSlots: unknown): () => void {
+export function installDirectoryPickerBrowseBridge(
+  rawSlots: unknown,
+  hostVersion: unknown = (globalThis as Record<string, unknown>)[CODINGNS_DSH_VERSION_GLOBAL],
+): () => void {
   const slots = rawSlots as DirectoryPickerSlotsLike | undefined
   if (
-    typeof slots?.factory !== 'function'
-    || typeof slots.registerFactory !== 'function'
+    (typeof hostVersion === 'string' && !isDshVersionAtLeast(hostVersion, '0.2.3-alpha.4'))
+    || typeof slots?.registerFactory !== 'function'
     || typeof slots.inject !== 'function'
     || typeof slots.register !== 'function'
   ) {
@@ -93,14 +93,14 @@ export function installDirectoryPickerBrowseBridge(rawSlots: unknown): () => voi
 
   const sync = (): void => {
     if (disposed) return
-    const hasWebFactory = slots.factory!(WEB_FACTORY_NAME) !== undefined
+    const hasWebFactory = typeof slots.factory !== 'function' || slots.factory(WEB_FACTORY_NAME) !== undefined
     if (!hasWebFactory) {
       unmount()
       return
     }
     if (mounted !== null) return
     // 若官方 directory-picker-auto 或其他插件已注册统一 Factory，不重复抢占。
-    if (slots.factory!(UNIFIED_FACTORY_NAME) !== undefined) return
+    if (slots.factory?.(UNIFIED_FACTORY_NAME) !== undefined) return
 
     const removers: (() => void)[] = []
     try {
@@ -109,16 +109,17 @@ export function installDirectoryPickerBrowseBridge(rawSlots: unknown): () => voi
         removers.push(slots.inject!(slotName, () => slots.register!({ name: slotName }, BrowseDirectoryFlowOutlet)))
       }
       mounted = removers
-    } catch {
+    } catch (error) {
       for (const remove of [...removers].reverse()) {
         try { remove() } catch { /* ignore rollback error */ }
       }
+      console.warn('[codingns4dsh] directory picker registration failed', error)
     }
   }
 
   sync()
   const subscriptions: (() => void)[] = []
-  if (typeof slots.subscribeFactory === 'function') {
+  if (typeof slots.factory === 'function' && typeof slots.subscribeFactory === 'function') {
     subscriptions.push(slots.subscribeFactory(WEB_FACTORY_NAME, sync))
     subscriptions.push(slots.subscribeFactory(UNIFIED_FACTORY_NAME, sync))
   }

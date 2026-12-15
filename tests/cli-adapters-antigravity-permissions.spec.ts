@@ -55,19 +55,24 @@ function finishAfterUsage(events: Awaited<ReturnType<typeof collect>>) {
 }
 
 test('AGY menu matches the native ACP modes', () => {
-  assert.deepEqual(nativeApprovalModes('antigravity'), ['manual', 'accept-edits', 'read-only', 'full-access'])
+  assert.deepEqual(nativeApprovalModes('antigravity'), ['manual', 'accept-edits', 'auto-review', 'read-only', 'full-access'])
   assert.equal(resolveNativeApprovalMode('antigravity', undefined), 'manual')
   assert.equal(resolveNativeApprovalMode('antigravity', 'inherit'), 'manual')
   const options = nativeApprovalCatalog('antigravity', t).options
-  assert.deepEqual(options.map(option => option.value), ['default', 'accept-edits', 'plan', 'danger-full-access'])
-  assert.equal(options[2]?.name, '规划')
+  assert.deepEqual(options.map(option => option.value), ['default', 'accept-edits', 'auto', 'plan', 'danger-full-access'])
+  assert.equal(options[3]?.name, '规划')
+  assert.equal(options[2]?.name, '自动审查')
+  assert.match(options[2]!.description, /agy.*DSH/)
+  assert.equal(nativeApprovalModeForValue('antigravity', 'auto'), 'auto-review')
   assert.match(options[1]!.description, /审批的命令.*DSH/)
   assert.equal(nativeApprovalModeForValue('antigravity', 'default'), 'manual')
 })
 
-test('Unsupported legacy modes resolve to the agy default', () => {
+test('AGY Auto routes remaining approvals to DSH and never inherits full access', () => {
+  const inherited = { sandboxMode: 'danger-full-access', approvalPolicy: 'never' } as const
   for (const nativeApprovalMode of ['inherit', 'auto-review'] as const) {
-    assert.deepEqual(resolveNativeApprovalPermission({ adapterId: 'antigravity', nativeApprovalMode }, { sandboxMode: 'danger-full-access', approvalPolicy: 'never' }), { nativeApprovalMode: 'manual', approvalPolicy: 'ask' })
+    assert.deepEqual(resolveNativeApprovalPermission({ adapterId: 'antigravity', nativeApprovalMode }, inherited),
+      { nativeApprovalMode: nativeApprovalMode === 'inherit' ? 'manual' : 'auto-review', approvalPolicy: 'ask' })
   }
 })
 
@@ -147,10 +152,13 @@ test('AGY saved modes survive cold reload without losing provider session identi
   const registry = makeRegistry(store)
   try {
     registry.setSession('s', { adapterId: 'antigravity', providerSessionId: 'existing', nativeApprovalMode: 'accept-edits' })
+    registry.setSession('auto', { adapterId: 'antigravity', providerSessionId: 'auto-existing', nativeApprovalMode: 'auto-review' })
     await store.flush()
     const coldStore = new CodingNsCliSessionStore(); coldStore.sync(records)
     const cold = makeRegistry(coldStore)
     try {
+      assert.equal(cold.getSession('auto').nativeApprovalMode, 'auto-review')
+      assert.equal(cold.getSession('auto').providerSessionId, 'auto-existing')
       assert.equal(cold.getSession('s').nativeApprovalMode, 'accept-edits')
       cold.setSession('old', { adapterId: 'antigravity', nativeApprovalMode: 'read-only' })
       assert.equal(cold.setSession('s', { adapterId: 'antigravity', nativeApprovalMode: 'full-access' }).providerSessionId, 'existing')
@@ -234,7 +242,7 @@ test('AGY single native permission slot connects DSH approval when selecting a m
     assert.equal(tree.props.children.filter(Boolean).length, 1)
     const control = tree.props.children[0]
     assert.match(control.props.t('confirm.description'), /agy/)
-    assert.equal(control.props.usePermissionCatalog((state: any) => state).value.options.length, 4)
+    assert.equal(control.props.usePermissionCatalog((state: any) => state).value.options.length, 5)
     assert.equal(control.props.useProjection('permissions').currentValue, 'default')
     assert.equal(await control.props.select('default'), true)
     assert.equal(selection.nativeApprovalMode, 'manual')
@@ -242,6 +250,9 @@ test('AGY single native permission slot connects DSH approval when selecting a m
     assert.equal(selection.nativeApprovalMode, 'manual')
     assert.equal(await control.props.select('accept-edits'), true)
     assert.equal(selection.nativeApprovalMode, 'accept-edits')
+    assert.equal(await control.props.select('auto'), true)
+    assert.equal(selection.nativeApprovalMode, 'auto-review')
+    assert.equal(nativePreset, 'danger-full-access')
     assert.equal(await control.props.select('inherit'), false)
     assert.equal(selection.providerSessionId, 'existing')
   } finally { renderer.dispose(); dispose(); removeNative(); removeRoot() }

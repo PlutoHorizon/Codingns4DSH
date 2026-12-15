@@ -135,5 +135,7 @@ export interface CodingNsCliDriver {
   steer?(sessionId: string, prompt: string, attachments?: readonly CodingNsCliAttachment[]): Promise<void> | void
   followUp?(sessionId: string, prompt: string): Promise<void> | void
   interrupt?(sessionId: string): Promise<void> | void
+  /** Release an idle imported session process; native transcript remains the resume source. */
+  releaseIdleSession?(sessionId: string): Promise<void> | void
   dispose?(): Promise<void> | void
 }

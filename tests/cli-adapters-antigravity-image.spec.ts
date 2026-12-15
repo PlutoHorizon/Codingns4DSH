@@ -622,6 +622,7 @@ const commandApproval = {
 for (const [mode, modeId, decision, optionId] of [
   ['manual', 'default', 'allowed-once', 'approve-this-command'],
   ['accept-edits', 'accept-edits', 'rejected', 'deny-this-command'],
+  ['auto-review', 'auto', 'rejected', 'deny-this-command'],
   ['read-only', 'plan', 'cancelled', undefined],
 ] as const) {
   test(`Antigravity text ${mode} returns DSH approval decision ${decision} through ACP`, { timeout: 5_000 }, async () => {

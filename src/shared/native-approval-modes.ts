@@ -3,7 +3,7 @@ import type { CodingNsCliPermissionState, CodingNsCliSandboxMode, CodingNsCliSes
 const CODEX: readonly CodingNsNativeApprovalMode[] = ['manual', 'auto-review', 'read-only', 'full-access-confirm', 'full-access']
 const CLAUDE: readonly CodingNsNativeApprovalMode[] = ['full-access-confirm']
 const ZCODE: readonly CodingNsNativeApprovalMode[] = ['manual', 'auto-review', 'read-only', 'accept-edits', 'full-access']
-const ANTIGRAVITY: readonly CodingNsNativeApprovalMode[] = ['manual', 'accept-edits', 'read-only', 'full-access']
+const ANTIGRAVITY: readonly CodingNsNativeApprovalMode[] = ['manual', 'accept-edits', 'auto-review', 'read-only', 'full-access']
 
 export function nativeApprovalModes(adapterId: string): readonly CodingNsNativeApprovalMode[] {
   return adapterId === 'codex' ? CODEX : adapterId === 'claude-code' ? CLAUDE : adapterId === 'zcode' ? ZCODE : adapterId === 'antigravity' ? ANTIGRAVITY : []
@@ -31,6 +31,10 @@ export function deriveChildNativeApprovalMode(
 ): CodingNsNativeApprovalMode | undefined {
   const supported = nativeApprovalModes(childAdapterId)
   if (supported.length === 0 || parentPermission === undefined) return undefined
+  // AGY Auto is an explicit session choice. Delegation alone must not opt a child into it.
+  if (childAdapterId === 'antigravity' && parentPermission.nativeApprovalMode === 'auto-review') {
+    return parentPermission.sandboxMode === 'read-only' ? 'read-only' : 'manual'
+  }
   if (parentPermission.nativeApprovalMode !== undefined && supported.includes(parentPermission.nativeApprovalMode)) {
     return parentPermission.nativeApprovalMode
   }

@@ -78,7 +78,7 @@ export function registerPeerHostReferenceSource(
   let uiWorkspace: UiWorkspaceService | undefined
   try {
     inputTriggers = ctx.get('inputTriggers') as InputTriggersService
-    sessions = ctx.get('sessions') as SessionsService
+    sessions = ctx.get('sessions') as unknown as SessionsService
   } catch {
     return () => undefined
   }
@@ -122,7 +122,7 @@ export function registerPeerHostReferenceSource(
       // 官方来源与这里都会调用同一个 Resolver；只有确实拿到非空候选时才让
       // 官方来源负责渲染。空数组和 `{ ok: false }` 都不能阻止摘要兜底，否则
       // 现有会话会被“请求成功但没有候选”的结果静默吞掉。
-      if (current !== null && !resolverFailed && remoteResult !== undefined && remoteResult.length > 0 && sessions?.binding(session.sessionId) !== undefined) return []
+      if (current !== null && !resolverFailed && remoteResult !== undefined && remoteResult.length > 0 && sessions?.binding?.(session.sessionId) !== undefined) return []
       if (!resolverFailed && remoteResult !== undefined && remoteResult.length > 0) {
         return remoteResult
           .filter((candidate) => candidate.sessionId !== session.sessionId)

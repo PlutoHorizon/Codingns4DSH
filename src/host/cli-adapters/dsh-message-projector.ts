@@ -567,7 +567,7 @@ function approvalReason(
   return undefined
 }
 
-function formatExecutionFailure(adapterId: string, message: string): string {
+export function formatExecutionFailure(adapterId: string, message: string): string {
   const content = `[${adapterId}] ${message}`
   const fence = '~'.repeat(Math.max(3, longestCharacterRun(content, '~') + 1))
   return `\n\n**外部 Agent 执行失败**\n\n${fence}text\n${content}\n${fence}\n`

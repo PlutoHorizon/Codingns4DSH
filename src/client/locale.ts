@@ -4,6 +4,7 @@ import { useMemo, useSyncExternalStore } from 'react'
 import type { Context } from '@deepseek-ai/cordis'
 import type { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
 import type { Translate } from '@deepseek-ai/dsh-client-ui-slots'
+import * as historyImportDictionary from './locales/historyImport.js'
 import * as debugDictionary from './locales/debug.js'
 import * as fileWorkspaceDictionary from './locales/fileWorkspace.js'
 import * as gitDictionary from './locales/git.js'
@@ -1214,6 +1215,7 @@ const en: Record<string, string> = {
   ...cliManagementDictionary.en,
   ...nativeApprovalDictionary.en,
   ...zcodeWorkflowDictionary.en,
+  ...historyImportDictionary.en,
   ...magpieDictionary.en,
   ...pluginUpdateDictionary.en,
   ...credentialsDictionary.en,
@@ -1236,6 +1238,7 @@ const zh: Record<string, string> = {
   ...cliManagementDictionary.zh,
   ...nativeApprovalDictionary.zh,
   ...zcodeWorkflowDictionary.zh,
+  ...historyImportDictionary.zh,
   ...magpieDictionary.zh,
   ...pluginUpdateDictionary.zh,
   ...credentialsDictionary.zh,

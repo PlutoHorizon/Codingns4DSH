@@ -1,4 +1,4 @@
-import { createElement } from 'react'
+import { createElement, Fragment } from 'react'
 import type { ReactElement } from 'react'
 import type { ConversationNodeDefinition, ConversationLocation, ConversationMatch, ConversationStartMatch } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type { CodingNsClientServices } from './features/types.js'
@@ -103,8 +103,16 @@ function ExternalToolNodeView(props: ExternalToolNodeProps): ReactElement {
     createElement('span', undefined, data.name),
     createElement('span', { style: { color: data.status === 'failed' ? dshThemeColor.error : dshThemeColor.labelTertiary, fontWeight: 400 } }, statusLabel),
   ),
-  createElement('pre', { style: { margin: '4px 0 0', whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontFamily: 'var(--dsw-font-family-mono, monospace)', color: dshThemeColor.labelSecondary } }, data.arguments),
-  output === undefined || output === '' ? null : createElement('pre', { style: { margin: '6px 0 0', maxHeight: 180, overflow: 'auto', whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontFamily: 'var(--dsw-font-family-mono, monospace)', color: data.status === 'failed' ? dshThemeColor.error : dshThemeColor.labelSecondary } }, output),
+  createElement(ExternalToolContent, { arguments: data.arguments, ...(output === undefined ? {} : {output}), failed: data.status === 'failed' }),
+  )
+}
+
+
+/** Shared tool parameter/output presentation; no execution or status inference. */
+export function ExternalToolContent(props: {arguments: string; output?: string; failed?: boolean}): ReactElement {
+  return createElement(Fragment, null,
+  createElement('pre', { style: { margin: '4px 0 0', whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontFamily: 'var(--dsw-font-family-mono, monospace)', color: dshThemeColor.labelSecondary } }, props.arguments),
+  props.output === undefined || props.output === '' ? null : createElement('pre', { style: { margin: '6px 0 0', maxHeight: 180, overflow: 'auto', whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontFamily: 'var(--dsw-font-family-mono, monospace)', color: props.failed ? dshThemeColor.error : dshThemeColor.labelSecondary } }, props.output),
   )
 }
 

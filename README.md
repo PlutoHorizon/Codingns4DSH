@@ -11,7 +11,7 @@
 
 **简体中文** · [English](README.en.md)
 
-**预发布版 `@jingyi0605/codingns4dsh@0.3.0-beta.1`** · DSH 最低版本 **`0.2.2-alpha.2`**（临时 Stage0 已验证 `0.2.2-rc.5` 和 `0.3.0-rc.1`；更新版本仅告警）· Node **`>= 24.9`** · macOS / Linux / Windows
+**预发布版 `@jingyi0605/codingns4dsh@0.3.0-beta.1-history.12`** · DSH 最低版本 **`0.2.2-alpha.2`**（临时 Stage0 已验证 `0.2.2-rc.5` 和 `0.3.0-rc.1`；更新版本仅告警）· Node **`>= 24.9`** · macOS / Linux / Windows
 
 本次验证使用 macOS 上两个隔离的 Stage0 Profile。`0.3.0-rc.1` 的 npm CLI 需用同一上游 tag 的 Cordis 组件才能启动；正式 Stage0 未切换。范围与限制见 [临时 Stage0 验收记录](docs/开发记录/20261122-DSH-0.2.3临时Stage0验收.md)。
 
@@ -93,7 +93,7 @@ Agent、终端和项目文件在运行 DSH 的电脑（Host）上处理；浏览
 | **Kiro CLI** | 权限确认、提问、思考强度 | CodexHost 上游贡献者：[gy212](https://github.com/gy212)<br>首次适配 [79675cd](https://github.com/BytePioneer-AI/codex-host/commit/79675cdbfdc042eb37a849c3eb1539e9efc40a0d) |
 | **Qoder** | 权限确认、提问、思考强度 | CodexHost 上游贡献者：[gy212](https://github.com/gy212)、[BytePioneer-AI（ChongWen）](https://github.com/BytePioneer-AI)<br>PR #289 合并 [8926130](https://github.com/BytePioneer-AI/codex-host/commit/8926130af1426a467747b66d8d2dbf68f7764a7b) |
 | **Qoder CN** | 权限确认、提问、思考强度 | CodexHost 上游贡献者：[gy212](https://github.com/gy212)、[BytePioneer-AI（ChongWen）](https://github.com/BytePioneer-AI)<br>PR #289 合并 [8926130](https://github.com/BytePioneer-AI/codex-host/commit/8926130af1426a467747b66d8d2dbf68f7764a7b) |
-| **Antigravity** | 会话续接、工具调用、思考强度、原生工具审批 | agy 支持「默认」「自动接受编辑」「规划」和「完全访问」。新建普通 agy 会话自动沿用上次选择。完全访问会免确认执行命令和文件操作。<br>CodexHost 上游贡献者：[gy212](https://github.com/gy212)<br>首次适配 [ed4e785](https://github.com/BytePioneer-AI/codex-host/commit/ed4e785116642eafc08e4186e92e83f3816c7765) |
+| **Antigravity** | 会话续接、工具调用、思考强度、原生工具审批 | agy 支持「默认」「自动接受编辑」「自动审查」「规划」和「完全访问」。自动审查由 agy 原生 Auto 处理，需确认的操作仍交给 DSH。若不可用则在发送前停止。新建普通 agy 会话自动沿用上次选择。完全访问会免确认执行命令和文件操作。<br>CodexHost 上游贡献者：[gy212](https://github.com/gy212)<br>首次适配 [ed4e785](https://github.com/BytePioneer-AI/codex-host/commit/ed4e785116642eafc08e4186e92e83f3816c7765) |
 
 Agent 的安装与登录由各自工具完成。适配细节见[外部 Agent 文档](specs/spec007.1-外部Agent适配器扩展/README.md)。
 
@@ -259,7 +259,7 @@ DSH 原生会话的翻译默认关闭，可在会话模型选择菜单中开启�
 ### 使用内置 Web 配置
 
 ```bash
-dsh plugin --profile web add @jingyi0605/codingns4dsh@0.3.0-beta.1
+dsh plugin --profile web add @jingyi0605/codingns4dsh@0.3.0-beta.1-history.12
 dsh web
 ```
 
@@ -269,7 +269,7 @@ dsh web
 
 ```bash
 dsh codingns --from-default-profile web --dump-config
-dsh plugin --profile codingns add @jingyi0605/codingns4dsh@0.3.0-beta.1
+dsh plugin --profile codingns add @jingyi0605/codingns4dsh@0.3.0-beta.1-history.12
 dsh codingns
 ```
 

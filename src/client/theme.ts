@@ -222,6 +222,14 @@ export const dshSettingsHelpStyle: CSSProperties = {
   lineHeight: 1.5,
 }
 
+export const dshSettingsRowTitleStyle: CSSProperties = {
+  display: 'block', fontSize: uiFontSize(13), lineHeight: 1.4,
+}
+
+export const dshSettingsRowHelpStyle: CSSProperties = {
+  display: 'block', marginTop: 3, ...dshSettingsHelpStyle, opacity: 0.75,
+}
+
 export const dshSettingsNoteStyle: CSSProperties = {
   padding: '10px 12px',
   border: `1px solid ${dshThemeColor.border}`,

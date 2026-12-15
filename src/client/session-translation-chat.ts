@@ -1,3 +1,4 @@
+import {createMarkdownLabels, type MarkdownTranslationLabels} from './markdown-labels.js'
 import { createElement, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { CSSProperties, ReactElement, ReactNode } from 'react'
 import { createPortal } from 'react-dom'
@@ -64,11 +65,7 @@ interface TranslationActionProps {
   readonly inline?: boolean
 }
 
-interface MarkdownTranslationLabels extends MarkdownLabels {
-  readonly code: MarkdownLabels['code'] & {
-    readonly toolbarLabels: NonNullable<MarkdownLabels['code']['toolbarLabels']>
-  }
-}
+
 
 /**
  * DSH 的表现层工厂渲染入口。`fallback` 是工厂缺失时的兜底内容，缺省渲染 null，
@@ -863,20 +860,6 @@ export function AssistantReasoningContent(props: AssistantReasoningContentProps)
   )
 }
 
-function createMarkdownLabels(chatT: (key: string) => string): MarkdownTranslationLabels {
-  return {
-    code: {
-      copyLabel: chatT('copy'),
-      copiedLabel: chatT('copied'),
-      toolbarLabels: {
-        codeLabel: chatT('codeBlock.title'),
-        wrapLabel: chatT('codeBlock.wrap'),
-        unwrapLabel: chatT('codeBlock.unwrap'),
-      },
-    },
-    footnotes: chatT('markdown.footnotes'),
-  }
-}
 
 function resolveMarkdownImagePath(value: string): string | undefined {
   if (typeof document === 'undefined' || !value.startsWith('/') || /^[/\\]{2}/u.test(value) || /[\u0000-\u001f\u007f]/u.test(value)) return undefined

@@ -8,6 +8,7 @@ import type { CodingNsCliCompactionInput, CodingNsCliCompactionResult, CodingNsC
 import { JsonRpcProcess, JsonRpcRequestError, type JsonRpcMessage } from './json-rpc-process.js'
 import { detectBinary, emptyCatalog, isRecord, textValue, usageChunk } from './rpc-driver-utils.js'
 import { CODEX_CATALOG, isProviderDefaultModel } from './model-catalog.js'
+import { readLines } from './native-history-reader.js'
 import { probeStoredSession, readFirstJsonRecord } from './session-probe.js'
 import { firstToolText, normalizeToolStatus, serializeToolValue } from './tool-observation.js'
 import { isQuestionEvent, questionAnswersRecord, readAgentQuestions } from './interaction-events.js'
@@ -296,9 +297,12 @@ export class CodexAppServerDriver implements CodingNsCliDriver {
   async probeSession(input: CodingNsCliSessionProbeInput): Promise<CodingNsCliSessionProbeResult> {
     return probeStoredSession(input, {
       roots: this.sessionRoots,
-      matches: (path, entry, id) => entry.isFile() && basename(path).endsWith(`${id}.jsonl`),
+      matches: (path, entry, id) => entry.isFile() && [id + '.jsonl', id + '.jsonl.zst'].some(suffix => basename(path).endsWith(suffix))
+        || entry.isFile() && basename(path).includes('-' + id + '_') && /\.jsonl(?:\.zst)?$/.test(path),
       validate: async (path, id) => {
-        const record = await readFirstJsonRecord(path)
+        const record = path.endsWith('.jsonl.zst')
+          ? (await readLines(path,0,1,input.signal)).lines[0]?.value
+          : await readFirstJsonRecord(path)
         return isRecord(record?.payload) && record.payload.id === id
       },
     })
@@ -1147,6 +1151,14 @@ export class CodexAppServerDriver implements CodingNsCliDriver {
     resolve({ answers: questionAnswersRecord(response) })
   }
 
+  async releaseIdleSession(sessionId: string): Promise<void> {
+    const session = this.sessions.get(sessionId)
+    if (!session) return
+    if (session.turnId !== null || session.segmentedTurn || session.compacting || session.pendingPermissions.size || session.pendingQuestions.size) throw new Error('Codex 会话尚未空闲，不能释放进程')
+    this.sessions.delete(sessionId)
+    await this.retireSession(session)
+  }
+
   dispose(): void {
     for (const session of this.sessions.values()) {
       if (session.segmentedTurn !== undefined) this.closeSegmentedTurn(session, session.segmentedTurn)
@@ -1236,7 +1248,7 @@ export class CodexAppServerDriver implements CodingNsCliDriver {
     }
     // 子代理托管开启时用 `-c` 覆盖注入 MCP 替身工具；工具由桥接转投成 DSH 原生子会话。
     const bridgeArgs = codexBridgeArgs(input.sessionId, this.descriptor.id)
-    const magpieProvider = readCodexMagpieProvider(this.codexHome, input.runtimeEnv)
+    const magpieProvider = readCodexMagpieProvider(this.codexHome)
     const magpieArgs = magpieProvider === null
       ? []
       : ['-c', `model_providers.${magpieProvider}.env_http_headers.x-magpie-session=${JSON.stringify('CODINGNS_MAGPIE_SESSION')}`]
@@ -1394,19 +1406,13 @@ function fingerprintRuntimeEnvironment(environment: Readonly<Record<string, stri
  * gateway. The provider override is passed only to that process, so the user's
  * config file and unrelated remote providers remain unchanged.
  */
-function readCodexMagpieProvider(
-  codexHome: string,
-  runtimeEnv: Readonly<Record<string, string>> | undefined,
-): string | null {
+function readCodexMagpieProvider(codexHome: string): string | null {
   const config = readTextFile(join(codexHome, 'config.toml'))
-  const provider = config === undefined ? 'openai' : readCodexTopLevelString(config, 'model_provider') ?? 'openai'
-  const baseUrl = readCodexProviderBaseUrl(config, provider)
-    ?? (provider === 'openai'
-      ? config === undefined ? undefined : readCodexTopLevelString(config, 'openai_base_url')
-      : undefined)
-    ?? (provider === 'openai' ? runtimeEnv?.OPENAI_BASE_URL ?? process.env.OPENAI_BASE_URL : undefined)
-  if (!isLoopbackV1Url(baseUrl) || !/^[A-Za-z0-9_-]+$/u.test(provider)) return null
-  return provider
+  if (config === undefined) return null
+  const provider = readCodexTopLevelString(config, 'model_provider')
+  // Codex 拒绝覆盖内置 openai provider 的请求头，使用本地聚合地址时也一样。
+  if (provider === undefined || provider === 'openai' || !/^[A-Za-z0-9_-]+$/u.test(provider)) return null
+  return isLoopbackV1Url(readCodexProviderBaseUrl(config, provider)) ? provider : null
 }
 
 function readCodexTopLevelString(config: string, key: string): string | undefined {
@@ -1425,8 +1431,7 @@ function readCodexTopLevelString(config: string, key: string): string | undefine
   return undefined
 }
 
-function readCodexProviderBaseUrl(config: string | undefined, provider: string): string | undefined {
-  if (config === undefined) return undefined
+function readCodexProviderBaseUrl(config: string, provider: string): string | undefined {
   let section = ''
   let inProvider = false
   for (const rawLine of config.split(/\r?\n/u)) {

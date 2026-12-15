@@ -11,7 +11,7 @@
 
 [简体中文](README.md) · **English**
 
-**Prerelease `@jingyi0605/codingns4dsh@0.3.0-beta.1`** · DSH minimum **`0.2.2-alpha.2`** (temporary Stage0 tested on `0.2.2-rc.5` and `0.3.0-rc.1`; newer versions only warn) · Node **`>= 24.9`** · macOS / Linux / Windows
+**Prerelease `@jingyi0605/codingns4dsh@0.3.0-beta.1-history.12`** · DSH minimum **`0.2.2-alpha.2`** (temporary Stage0 tested on `0.2.2-rc.5` and `0.3.0-rc.1`; newer versions only warn) · Node **`>= 24.9`** · macOS / Linux / Windows
 
 Verification ran in two isolated Stage0 profiles on macOS. The `0.3.0-rc.1` npm CLI needed Cordis components built from the matching upstream tag. The existing Stage0 was not switched. See the [Stage0 verification notes](docs/开发记录/20261122-DSH-0.2.3临时Stage0验收.md) for scope and limitations.
 
@@ -91,7 +91,7 @@ The table highlights selected capabilities; availability depends on the Agent an
 | **Kiro CLI** | Approvals, questions, thinking controls | CodexHost contributor: [gy212](https://github.com/gy212)<br>Initial integration: [79675cd](https://github.com/BytePioneer-AI/codex-host/commit/79675cdbfdc042eb37a849c3eb1539e9efc40a0d) |
 | **Qoder** | Approvals, questions, thinking controls | CodexHost contributors: [gy212](https://github.com/gy212), [BytePioneer-AI (ChongWen)](https://github.com/BytePioneer-AI)<br>PR #289 merge: [8926130](https://github.com/BytePioneer-AI/codex-host/commit/8926130af1426a467747b66d8d2dbf68f7764a7b) |
 | **Qoder CN** | Approvals, questions, thinking controls | CodexHost contributors: [gy212](https://github.com/gy212), [BytePioneer-AI (ChongWen)](https://github.com/BytePioneer-AI)<br>PR #289 merge: [8926130](https://github.com/BytePioneer-AI/codex-host/commit/8926130af1426a467747b66d8d2dbf68f7764a7b) |
-| **Antigravity** | Session resume, tool calls, thinking controls, native tool approvals | Select Default, Accept edits, Plan or Full access. New agy conversations reuse the last selected mode. Full access runs commands and file operations without prompting.<br>CodexHost contributor: [gy212](https://github.com/gy212)<br>Initial integration: [ed4e785](https://github.com/BytePioneer-AI/codex-host/commit/ed4e785116642eafc08e4186e92e83f3816c7765) |
+| **Antigravity** | Session resume, tool calls, thinking controls, native tool approvals | Select Default, Accept edits, Auto review, Plan or Full access. Native agy Auto sends remaining approval requests to DSH. If Auto is unavailable, the prompt is withheld. New agy conversations reuse the last selected mode. Full access runs commands and file operations without prompting.<br>CodexHost contributor: [gy212](https://github.com/gy212)<br>Initial integration: [ed4e785](https://github.com/BytePioneer-AI/codex-host/commit/ed4e785116642eafc08e4186e92e83f3816c7765) |
 
 Each Agent handles its own installation and login. See the [Agent adapter documentation](specs/spec007.1-外部Agent适配器扩展/README.md) (Chinese) for integration details.
 
@@ -240,7 +240,7 @@ The account menu shows login status, access method, connection latency and Host 
 ### Use the Built-in Web Profile
 
 ```bash
-dsh plugin --profile web add @jingyi0605/codingns4dsh@0.3.0-beta.1
+dsh plugin --profile web add @jingyi0605/codingns4dsh@0.3.0-beta.1-history.12
 dsh web
 ```
 
@@ -250,7 +250,7 @@ Create a separate environment from the built-in Web profile:
 
 ```bash
 dsh codingns --from-default-profile web --dump-config
-dsh plugin --profile codingns add @jingyi0605/codingns4dsh@0.3.0-beta.1
+dsh plugin --profile codingns add @jingyi0605/codingns4dsh@0.3.0-beta.1-history.12
 dsh codingns
 ```
 

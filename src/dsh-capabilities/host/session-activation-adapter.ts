@@ -4,10 +4,11 @@ export interface SessionActivationController {
 }
 
 /** Resume before creation; successful activation must preserve the caller's exact identity. */
-export function createSessionActivator(store: { get(id: string): unknown } | undefined, controller: SessionActivationController | undefined) {
+export function createSessionActivator(store: { get(id: string): unknown } | undefined, controllerSource: SessionActivationController | undefined | (() => SessionActivationController | undefined)) {
   const pending = new Map<string, Promise<string | null>>()
   async function activate(sessionId: string, cwd?: string): Promise<string | null> {
     if (store?.get(sessionId) !== undefined) return sessionId
+    const controller = typeof controllerSource === 'function' ? controllerSource() : controllerSource
     if (typeof controller?.resolveAgent === 'function') {
       const resolved = await controller.resolveAgent(sessionId)
       if (resolved.error !== undefined) {

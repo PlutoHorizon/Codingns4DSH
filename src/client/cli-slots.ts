@@ -250,12 +250,15 @@ function useSelection(sessionId: string | undefined, rpc: CodingNsRpcClient): [S
   useEffect(() => {
     if (sessionId === undefined || sessionId.trim() === '') return
     let active = true
-    const loaded = loadCliSessionConfig(rpc, sessionId)
+    const initialSelection = selections.get(sessionId)
+    // A host-side import can change bindings while this route is cached. Refresh
+    // once when its first Slot mounts; sibling Slots share that pending read.
+    const loaded = loadCliSessionConfig(rpc, sessionId, { force: !selectionListeners.get(sessionId)?.size })
     void loaded
       .then((value) => {
         if (!active) return
         // 用户可能已在 session/get 返回前切换 Agent；旧响应不能覆盖本地最新选择。
-        if (selections.has(sessionId)) return
+        if (selections.get(sessionId) !== initialSelection || selectionUpdates.has(sessionId)) return
         publishSelection(sessionId, value)
       })
       .catch(() => undefined)
@@ -311,7 +314,7 @@ function useSelection(sessionId: string | undefined, rpc: CodingNsRpcClient): [S
   return [selection, update]
 }
 
-function publishSelection(sessionId: string, next: SelectionState): void {
+export function publishSelection(sessionId: string, next: SelectionState): void {
   const roleCleared = next.roleSlug === ''
   const normalized: SelectionState = {
     adapterId: next.adapterId,

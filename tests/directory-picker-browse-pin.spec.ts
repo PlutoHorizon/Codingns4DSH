@@ -272,3 +272,41 @@ test('已有 directory.browser Factory 时，客户端桥接器不重复抢占',
   assert.equal(slotRegistrations.size, 0)
   stop()
 })
+
+function publicSlotsFixture() {
+  const { slots: { register, registerFactory, inject }, ...state } = makeSlotsFixture()
+  return { slots: { register, registerFactory, inject }, ...state }
+}
+
+test('rc.1 仅公开注册接口时三个入口均转发到内嵌目录选择器，卸载后可重挂', () => {
+  const { slots, factories, slotRegistrations } = publicSlotsFixture()
+  const stop = installDirectoryPickerBrowseBridge(slots, '0.3.0-rc.1')
+  slots.registerFactory({ name: 'directory.browser.web', scope: 'root' }, props => props.onPicked)
+  const onPicked = () => undefined
+  const renderFactorySlot = (name: string, props: Record<string, unknown>): unknown =>
+    factories.get(name)!({ ...props, renderFactorySlot })
+  assert.equal(slotRegistrations.size, 3)
+  for (const entry of slotRegistrations.values()) assert.equal(entry({ open: true, renderFactorySlot, onPicked }), onPicked)
+  const duplicate = installDirectoryPickerBrowseBridge(slots)
+  duplicate()
+  assert.equal(slotRegistrations.size, 3)
+  stop()
+  stop()
+  assert.equal(slotRegistrations.size, 0)
+  assert.deepEqual([...factories.keys()], ['directory.browser.web'])
+  const again = installDirectoryPickerBrowseBridge(slots)
+  assert.equal(slotRegistrations.size, 3)
+  again()
+})
+
+test('旧版跳过注册，rc.1 入口注入失败撤回部分注册', () => {
+  const { slots, factories, slotRegistrations } = publicSlotsFixture()
+  installDirectoryPickerBrowseBridge(slots, '0.2.3-alpha.3')
+  assert.equal(slotRegistrations.size, 0)
+  installDirectoryPickerBrowseBridge({ ...slots, inject(name: string, callback: () => () => void) {
+    if (name === 'workspace.picker.directoryFlow') throw new Error('occupied')
+    return slots.inject(name, callback)
+  } }, '0.3.0-rc.1')
+  assert.equal(slotRegistrations.size, 0)
+  assert.equal(factories.size, 0)
+})

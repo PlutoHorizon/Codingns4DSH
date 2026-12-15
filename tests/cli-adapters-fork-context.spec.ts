@@ -352,7 +352,16 @@ test('installForkAdapterBinding eagerly forks provider session on full fork and 
       return () => { streamListener = undefined }
     },
   }
-  const features = new FeatureRegistry({ rpc: table, events, nativeSessions: nativeSessions as never })
+  // The native bridge and scoped Cordis injection expose two proxies of one service.
+  const originalFork = controller.fork
+  const dshContext = {
+    get: () => undefined,
+    inject(keys: string[], apply: (ctx: unknown) => undefined | (() => void)) {
+      const release = keys.includes('sessionController') ? apply({get: () => new Proxy(controller, {})}) : undefined
+      return { dispose: () => release?.() }
+    },
+  }
+  const features = new FeatureRegistry({ rpc: table, events, nativeSessions: nativeSessions as never, dshContext: dshContext as never })
   features.register(createCliAdaptersFeature({ registry }))
   await features.start('cliAdapters')
 
@@ -397,6 +406,7 @@ test('installForkAdapterBinding eagerly forks provider session on full fork and 
     assert.match(turnInputs[1]!.prompt, /<current_user_message>\nBranch from turn 1\n<\/current_user_message>/)
   } finally {
     await features.disable('cliAdapters')
+    assert.equal(controller.fork, originalFork)
   }
 })
 

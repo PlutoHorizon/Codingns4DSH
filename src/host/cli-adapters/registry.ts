@@ -140,6 +140,24 @@ export class CodingNsCliAdapterRegistry {
   private readonly providerProbeTimeoutMs: number
   private readonly providerProbeConcurrency: number
   private readonly probes = new Map<string, Promise<void>>()
+  private readonly importingSessions = new Set<string>()
+  private historyHooks?: { beforeTurn(sessionId: string): Promise<void>; binding?(sessionId: string): CodingNsCliSessionConfig | undefined; driverFinished?(sessionId: string, succeeded: boolean): void }
+  setHistoryHooks(hooks: { beforeTurn(sessionId: string): Promise<void>; binding?(sessionId: string): CodingNsCliSessionConfig | undefined; driverFinished?(sessionId: string, succeeded: boolean): void }): void { this.historyHooks = hooks }
+  providerHistoryOwner(adapterId: string, providerSessionId: string, except: string): string | undefined {
+    return this.sessionStore?.list({ includeArchived: true }).find(row => row.dshSessionId !== except && row.adapterId === adapterId && row.providerSessionId === providerSessionId)?.dshSessionId
+      ?? [...this.sessions].find(([id,row]) => id !== except && row.adapterId === adapterId && row.providerSessionId === providerSessionId)?.[0]
+  }
+  async releaseHistorySession(sessionId: string): Promise<void> {
+    if (this.executingSessions.has(sessionId) || this.segmentedTurns.has(sessionId)) throw new Error('原生回合尚未结束，不能释放会话')
+    const config = this.getSession(sessionId)
+    await this.requireEnabledDriver(config.adapterId).releaseIdleSession?.(sessionId)
+  }
+  async withHistoryImport<T>(sessionId: string, task: () => Promise<T>): Promise<T> {
+    if (this.disposed || this.executingSessions.size || this.segmentedTurns.size || this.importingSessions.size
+      || this.archivingSessions.has(sessionId) || this.maintenanceAdapters.size) throw new Error('Agent 或历史导入正在运行，请稍后同步')
+    this.importingSessions.add(sessionId)
+    try { return await task() } finally { this.importingSessions.delete(sessionId) }
+  }
   private readonly executingSessions = new Map<string, CodingNsCliAdapterId>()
   private readonly maintenanceAdapters = new Set<string>()
   private readonly archivingSessions = new Set<string>()
@@ -321,7 +339,7 @@ export class CodingNsCliAdapterRegistry {
   beginMaintenance(adapterId: string): () => void {
     if (this.disposed) throw new CodingNsRpcError('CODINGNS_CLI_MANAGEMENT_UNAVAILABLE', 'The Agent registry is stopped.')
     this.requireDriver(adapterId)
-    if (this.maintenanceAdapters.has(adapterId)
+    if (this.importingSessions.size || this.maintenanceAdapters.has(adapterId)
       || [...this.executingSessions.values()].includes(adapterId)
       || [...this.segmentedTurns.values()].some((turn) => turn.adapterId === adapterId)) {
       throw new CodingNsRpcError('CODINGNS_CLI_MANAGEMENT_BUSY', 'Wait for this Agent to finish its active tasks before changing its installation.')
@@ -445,8 +463,11 @@ export class CodingNsCliAdapterRegistry {
     }
   }
 
-  setSession(sessionId: string, config: CodingNsCliSessionConfig, options: { readonly rememberPreference?: boolean; readonly inheritSelection?: boolean } = {}): CodingNsCliSessionConfig {
+  setSession(sessionId: string, config: CodingNsCliSessionConfig, options: { readonly rememberPreference?: boolean; readonly inheritSelection?: boolean; readonly historyImport?: boolean } = {}): CodingNsCliSessionConfig {
     if (sessionId.trim() === '') throw new CodingNsRpcError('CODINGNS_CLI_INVALID_SESSION', 'sessionId 不能为空')
+    if (this.importingSessions.has(sessionId) && !options.historyImport) {
+      throw new CodingNsRpcError('CODINGNS_CLI_INVALID_SESSION', '历史正在导入，暂不能修改会话绑定')
+    }
     // dsh 是 DSH 自带的默认 Agent，不对应一个外部驱动，但仍需要作为会话
     // 配置保存值，方便 Client 从外部 CLI 切回默认 Agent。
     if (config.adapterId !== 'dsh') this.requireEnabledDriver(config.adapterId)
@@ -721,6 +742,11 @@ export class CodingNsCliAdapterRegistry {
   }
 
   getSession(sessionId: string): CodingNsCliSessionConfig {
+    const existing = this.sessions.get(sessionId) ?? this.sessionStore?.get(sessionId)
+    if (!existing?.providerSessionId) {
+      const imported = this.historyHooks?.binding?.(sessionId)
+      if (imported && this.isEnabled(imported.adapterId)) this.sessions.set(sessionId, imported)
+    }
     const teamRecord = this.sessions.get(sessionId) ?? this.sessionStore?.get(sessionId)
     if (teamRecord?.teamId && teamRecord.adapterId !== 'dsh' && !this.isEnabled(teamRecord.adapterId)) {
       throw new CodingNsRpcError('TEAM_ADAPTER_UNAVAILABLE', 'The Team participant adapter is disabled.')
@@ -846,7 +872,7 @@ export class CodingNsCliAdapterRegistry {
     const config = this.getSession(sessionId)
     const driver = this.requireEnabledDriver(config.adapterId)
     if (!driver.compact) throw new CodingNsRpcError('CODINGNS_CLI_UNSUPPORTED', 'Native compaction is unavailable for this Agent.')
-    if (this.executingSessions.has(sessionId) || this.segmentedTurns.has(sessionId)
+    if (this.importingSessions.has(sessionId) || this.executingSessions.has(sessionId) || this.segmentedTurns.has(sessionId)
       || this.maintenanceAdapters.has(config.adapterId) || this.archivingSessions.has(sessionId)) {
       throw new CodingNsRpcError('CODINGNS_CLI_MANAGEMENT_BUSY', 'The Agent or session is busy.')
     }
@@ -890,7 +916,7 @@ export class CodingNsCliAdapterRegistry {
 
   /** 供原生 Subagent Provider 执行首轮；不创建普通外部会话索引。 */
   async *runSubagentTurn(input: CodingNsCliTurnInput & { readonly adapterId: CodingNsCliAdapterId }): AsyncIterable<CodingNsAgentEvent> {
-    if (this.maintenanceAdapters.has(input.adapterId) || this.executingSessions.has(input.sessionId)) {
+    if (this.importingSessions.size || this.maintenanceAdapters.has(input.adapterId) || this.executingSessions.has(input.sessionId)) {
       throw new CodingNsRpcError('CODINGNS_CLI_MANAGEMENT_BUSY', 'This Agent or session is already busy.')
     }
     const driver = this.requireEnabledDriver(input.adapterId)
@@ -923,7 +949,7 @@ export class CodingNsCliAdapterRegistry {
     if (this.maintenanceAdapters.has(input.adapterId)) {
       throw new CodingNsRpcError('CODINGNS_CLI_MANAGEMENT_BUSY', 'Wait for this Agent’s installation change to finish.')
     }
-    if (this.executingSessions.has(input.sessionId)) {
+    if (this.importingSessions.size || this.executingSessions.has(input.sessionId)) {
       throw new CodingNsRpcError('CODINGNS_CLI_INVALID_SESSION', '外部会话已有一轮执行正在进行')
     }
     this.executingSessions.set(input.sessionId, input.adapterId)
@@ -960,6 +986,7 @@ export class CodingNsCliAdapterRegistry {
           throw new CodingNsRpcError('CODINGNS_CLI_SESSION_MISSING', '外部 Agent 原始会话已删除，无法继续恢复')
         }
       }
+      if (!this.segmentedTurns.has(input.sessionId)) await this.historyHooks?.beforeTurn(input.sessionId)
       const suspended = this.segmentedTurns.get(input.sessionId)
       const internalContinuation = !input.peerInput && hasNativeStepNoticeInput(input.messages)
       const currentMessageKey = internalContinuation ? undefined : latestHumanMessageKey(input.messages)
@@ -1175,6 +1202,7 @@ export class CodingNsCliAdapterRegistry {
           if (providerIdentityChanged) await this.sessionStore?.flush()
         }
         if (event.type === 'finish') {
+          this.historyHooks?.driverFinished?.(input.sessionId,event.reason === 'stop')
           this.segmentedTurns.delete(input.sessionId)
           this.liveSteers.delete(input.sessionId)
           this.sessionStore?.upsert(input.sessionId, { ...this.sessions.get(input.sessionId) ?? current, status: event.reason === 'error' ? 'error' : 'idle' })
@@ -1333,7 +1361,7 @@ export class CodingNsCliAdapterRegistry {
   async archiveSession(sessionId: string): Promise<CodingNsCliSessionRecord | undefined> {
     const current = this.sessionStore?.get(sessionId)
     if (current === undefined) return undefined
-    if (current.status === 'active' || this.executingSessions.has(sessionId)) {
+    if (current.status === 'active' || this.importingSessions.has(sessionId) || this.executingSessions.has(sessionId)) {
       throw new CodingNsRpcError('CODINGNS_CLI_INVALID_SESSION', '外部会话正在执行，不能归档')
     }
     if (this.archivingSessions.has(sessionId)) {

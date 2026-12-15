@@ -1,4 +1,5 @@
 import { registerZcodeWorkflowUi } from '../zcode-workflow.js'
+import { HistoryImportSettings } from '../history-import-settings.js'
 import { createElement, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { CSSProperties, ReactElement } from 'react'
 import type {
@@ -12,9 +13,10 @@ import type { PeerHostClientRecord } from '../../shared/contracts/peer-host.js'
 import { createVirtualSessionId } from '../../shared/contracts/peer-host.js'
 import { normalizeSubagentBridgeSettings, SUBAGENT_BRIDGE_MAX_CONCURRENT_LIMITS } from '../../shared/contracts/config.js'
 import { adapterDetectionLabel, callCliRpc, catalogRefreshErrorMessage, errorMessage } from '../cli-catalog.js'
-import { dshFormRootStyle, dshSettingsButtonStyle, dshSettingsFieldStyle, dshSettingsHelpStyle, dshSettingsListRowStyle, dshThemeColor } from '../theme.js'
+import { dshFormRootStyle, dshSettingsButtonStyle, dshSettingsFieldStyle, dshSettingsHelpStyle, dshSettingsListRowStyle, dshSettingsRowTitleStyle, dshSettingsRowHelpStyle, dshThemeColor } from '../theme.js'
 import { useCodingNsTranslator } from '../locale.js'
 import { CliSettingsDialog } from '../cli-settings-dialog.js'
+import { registerHistoryConversationUi } from '../history-conversation.js'
 import { registerExternalToolStreamUi } from '../external-tool-stream.js'
 import { readNativeTranslationDefault } from '../native-translation-default.js'
 import { startContextBreakdownDom } from '../context-breakdown-dom.js'
@@ -160,6 +162,7 @@ export const cliAdaptersFeature: CodingNsClientFeatureModule = {
     const slots = context.services.slots
     if (slots === undefined) return
     context.resources.add(registerExternalToolStreamUi(context.services))
+    context.resources.add(registerHistoryConversationUi(context.services))
     // CLI Slot 带有浏览器图片资源，启用模块时再加载，避免 Node 侧读取 Client 元数据时解析图片。
     const { registerCliConversationSlots } = await import('../cli-slots.js')
     // 原生会话的翻译开关默认值由会话翻译模块注册；未启用该模块时按关闭处理。
@@ -182,6 +185,7 @@ export function CliAdaptersPanel(props: FeaturePanelProps): ReactElement {
   useEffect(() => { if (!props.enabled) setOpen(false) }, [props.enabled])
   return createElement('div', { style: dshFormRootStyle },
     createElement(CliDelegationSettings, props),
+    createElement(HistoryImportSettings, props),
     createElement('button', {
       type: 'button', disabled: !props.enabled, 'aria-haspopup': 'dialog', 'aria-expanded': open,
       onClick: () => setOpen(true), style: { ...dshSettingsButtonStyle, width: '100%', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 },
@@ -243,8 +247,8 @@ export function CliDelegationSettings({ services, enabled, snapshot, notify }: F
   return createElement('div', { style: dshFormRootStyle },
     createElement('label', { style: dshSettingsListRowStyle },
       createElement('span', { style: { flex: '1 1 auto', minWidth: 0 } },
-        createElement('strong', { style: { display: 'block', fontSize: uiFontSize(13), lineHeight: 1.4 } }, t('cli.subagentBridge')),
-        createElement('span', { style: { display: 'block', marginTop: 3, ...dshSettingsHelpStyle, opacity: 0.75 } }, t('cli.subagentBridgeDescription')),
+        createElement('strong', { style: dshSettingsRowTitleStyle }, t('cli.subagentBridge')),
+        createElement('span', { style: dshSettingsRowHelpStyle }, t('cli.subagentBridgeDescription')),
       ),
       createElement(SettingsSwitch, {
         'aria-label': t('cli.subagentBridgeToggle'),
@@ -255,8 +259,8 @@ export function CliDelegationSettings({ services, enabled, snapshot, notify }: F
     ),
     createElement('label', { style: { ...dshSettingsListRowStyle, opacity: bridgeEnabled ? 1 : 0.5 } },
       createElement('span', { style: { flex: '1 1 auto', minWidth: 0 } },
-        createElement('strong', { style: { display: 'block', fontSize: uiFontSize(13), lineHeight: 1.4 } }, t('cli.subagentBridgeConcurrency')),
-        createElement('span', { style: { display: 'block', marginTop: 3, ...dshSettingsHelpStyle, opacity: 0.75 } }, t('cli.subagentBridgeConcurrencyHelp')),
+        createElement('strong', { style: dshSettingsRowTitleStyle }, t('cli.subagentBridgeConcurrency')),
+        createElement('span', { style: dshSettingsRowHelpStyle }, t('cli.subagentBridgeConcurrencyHelp')),
       ),
       createElement('input', {
         type: 'number',

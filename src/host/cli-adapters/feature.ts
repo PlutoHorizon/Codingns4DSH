@@ -11,6 +11,7 @@ import { readExternalTurn, supportsBackgroundTurns } from './background-turn.js'
 import { installBackgroundTurnDelivery } from './background-turn-delivery.js'
 import { antigravityContextProjection, zcodeContextProjection } from './provider-context-projection.js'
 import { readAntigravityContextDetails } from './antigravity-session-db.js'
+import { HistoryImportService } from './history-import.js'
 import type { FeatureModule, FeatureResourceScope } from '../../shared/contracts/feature.js'
 import type { CodingNsCliAdapterId, CodingNsCliAttachment, CodingNsCliMessage, CodingNsCliModelCatalog, CodingNsCliSandboxMode, CodingNsCliSessionConfig } from '../../shared/contracts/cli-adapter.js'
 import { readAntigravityOrchestratorSelection } from '../../shared/contracts/antigravity-orchestrator.js'
@@ -435,6 +436,9 @@ export function createCliAdaptersFeature(options: {
       }
       const translationRecovery = createSessionTranslationRecovery(translation, sessionId => registry.getSession(sessionId))
       context.resources.add(() => translationRecovery.dispose())
+      const historyImport = new HistoryImportService(nativeSessions, registry)
+      registry.setHistoryHooks(historyImport)
+      context.resources.add(() => historyImport.close())
       if (nativeSessions !== undefined) {
         const disposeNativeEvents = nativeSessions.subscribe({
           onEvent: (session, event) => {
@@ -442,6 +446,7 @@ export function createCliAdaptersFeature(options: {
             const eventType = nativeEventType(event)
             if (sessionId === undefined || eventType === undefined) return
             if (eventType === 'turn/start' || eventType === 'turn/end') clearDelegationAuthorization(sessionId)
+            if (eventType === 'turn/end') void historyImport.afterTurn(sessionId).catch(() => { /* A dirty marker blocks replay until reviewed. */ })
             // 旧会话可能不在启动时的 SessionStore.list() 中，直到用户点击
             // 侧栏才加载。加载事件本身携带完整快照，此时补做一次迁移；
             // fork 子会话的绑定来自父会话，必须把祖先链一起交给迁移。
@@ -559,6 +564,36 @@ export function createCliAdaptersFeature(options: {
           case 'subagent/agent': return zcodeSubagents.readAgent(payload)
           case 'management/zcode-directory/get': return zcodeInstallDirectory
           case 'management/zcode-directory/set': return setZcodeInstallDirectory(payload, signal)
+          case 'history/imported': return historyImport.imported(typeof asRecord(payload)?.cursor==='number'?asRecord(payload)!.cursor:0)
+          case 'history/job': return historyImport.jobStatus()
+          case 'history/pause': {
+            const id=asRecord(payload)?.id
+            if(typeof id!=='string')throw new Error('无效同步任务')
+            return historyImport.pauseJob(id)
+          }
+          case 'history/start': {
+            const key=asRecord(payload)?.key
+            if(typeof key!=='string'||key.length!==64)throw new Error('无效历史来源')
+            return historyImport.startSync(key,async result=>{
+              selectExternalModelForSession(dshContext,result.sessionId,registry.getSession(result.sessionId))
+              await nativeSessions?.flush(result.sessionId)
+            })
+          }
+          case 'history/discover': {
+            const p = asRecord(payload)
+            if (p?.adapterId !== 'claude-code' && p?.adapterId !== 'codex') throw new Error('只支持 Claude Code / Codex')
+            return historyImport.discover(p.adapterId, typeof p.cursor === 'number' ? p.cursor : 0, signal, p.primary === true)
+          }
+          case 'history/import':
+          case 'history/sync': {
+            const p = asRecord(payload)
+            if (typeof p?.key !== 'string' || p.key.length !== 64) throw new Error('无效历史来源')
+            const result = await historyImport.sync(p.key, action === 'history/import' ? undefined : readSessionId(payload), signal)
+            selectExternalModelForSession(dshContext, result.sessionId, registry.getSession(result.sessionId))
+            await nativeSessions?.flush(result.sessionId)
+            return result
+          }
+          case 'history/status': return historyImport.status(readSessionId(payload))
           case 'management/plan':
           case 'management/start':
           case 'management/status':
@@ -603,7 +638,15 @@ export function createCliAdaptersFeature(options: {
             if (session !== undefined && nativeSessions !== undefined && sessionStore.get(sessionId) === undefined) {
               sessionStore.migrateLegacySessions(collectMigrationChain(nativeSessions, session))
             }
-            return registry.getSession(sessionId)
+            const config = registry.getSession(sessionId)
+            const imported = historyImport.binding(sessionId)
+            if (imported && imported.adapterId === config.adapterId && imported.providerSessionId === config.providerSessionId) {
+              // Repair older imports when opened, without sending a prompt or
+              // changing a route the user explicitly rebound to another Agent.
+              selectExternalModelForSession(dshContext, sessionId, config)
+              await nativeSessions?.flush(sessionId)
+            }
+            return config
           }
           case 'session/antigravity-compaction':
           case 'session/antigravity-context': {
@@ -2064,6 +2107,10 @@ function collectMigrationChain(
   return chain.reverse()
 }
 
+// Cordis can return distinct service proxies for the bridge and inject scopes.
+// Identify the installed method on the underlying service, not the proxy.
+const installedForkHooks = new WeakSet<object>()
+
 /**
  * DSH's native fork command creates the child with the global native default.
  * Capture the source binding around that command so the child is immediately
@@ -2080,6 +2127,7 @@ function installForkAdapterBinding(
   const original = controller?.fork
   if (controller === undefined || original === undefined) return undefined
   const originalDescriptor = Object.getOwnPropertyDescriptor(controller, 'fork')
+  if (installedForkHooks.has(originalDescriptor?.value ?? original)) return undefined
   const fork = async function (
     this: CodingNsNativeSessionController,
     request: { readonly sessionId: string; readonly atSeq?: number; readonly allowMigration?: boolean },
@@ -2162,12 +2210,15 @@ function installForkAdapterBinding(
     return result
   }
   try {
+    installedForkHooks.add(fork)
     controller.fork = fork
   } catch {
     return undefined
   }
   return () => {
     try {
+      // A second disposer or a later plugin may no longer own this method.
+      if (Object.getOwnPropertyDescriptor(controller, 'fork')?.value !== fork) return
       // Cordis 代理上的赋值会落到真实服务实例，`fork` 原本在原型上；没有自有描述符时
       // 删除自有属性才能还原，而不是在实例上再留一个指向原函数的自有属性。
       if (originalDescriptor !== undefined) Object.defineProperty(controller, 'fork', originalDescriptor)
