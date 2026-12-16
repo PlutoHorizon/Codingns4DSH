@@ -48,7 +48,10 @@ export interface CliSubscriptionResetResult {
 }
 
 /** Host 读取 Provider 订阅后返回给 Client 的安全摘要。 */
+export const QUOTA_MAX_AGE_MS = 30 * 60_000
+
 export interface CliSubscriptionUsage {
+  readonly stale?: boolean
   readonly authenticated: boolean
   readonly planType: string | null
   /**

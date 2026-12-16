@@ -292,14 +292,17 @@ test('Antigravity normal failures back off exponentially, cap at 6 hours, and re
   assert.ok(await service.read())
   now += 15 * MINUTE
   succeed = false
-  assert.equal(await service.read(), null)
+  const stale = await service.read()
+  assert.equal(stale?.stale, true)
   const before = calls
   now += 10 * MINUTE - 1
-  assert.equal(await service.read(), null)
+  assert.deepEqual(await service.read(), stale)
   assert.equal(calls, before)
   now += 1
   await service.read()
   assert.equal(calls, before + 1)
+  now += 5 * MINUTE
+  assert.equal(await service.read(), null)
 })
 
 test('Antigravity authentication and policy refusals halt retries for 6 hours even with partial quotas', async () => {
@@ -528,4 +531,26 @@ test('Antigravity reads accountName from isolated usage.log and merges passively
   assert.equal(switched?.accountName, 'bob@example.com')
   assert.equal(switched?.planType, null)
   await service.dispose()
+})
+
+test('AGY timeout preserves capture time, recovery replaces it and refusal clears it', async () => {
+  let now = 0
+  let mode = 'ok'
+  const service = reader({ timeoutMs: 100, now: () => now, spawn: ((...args: Parameters<typeof spawn>) =>
+    mode === 'timeout' ? fakeChild() : stubUsageSpawn(USAGE_JSON, mode === 'deny' ? 'HTTP 401' : '')(...args)) as typeof spawn })
+  const first = await service.read()
+  now += 15 * MINUTE
+  mode = 'timeout'
+  const stale = await service.read()
+  assert.equal(stale?.stale, true)
+  assert.equal(stale?.capturedAt, first?.capturedAt)
+  now += MINUTE
+  mode = 'ok'
+  const fresh = await service.read()
+  assert.ok(fresh && !fresh.stale)
+  assert.notEqual(fresh.capturedAt, first?.capturedAt)
+  now += 15 * MINUTE
+  mode = 'deny'
+  assert.equal(await service.read(), null)
+  assert.equal(await service.read(), null)
 })

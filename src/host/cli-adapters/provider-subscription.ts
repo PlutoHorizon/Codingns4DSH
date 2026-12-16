@@ -1,4 +1,5 @@
-import { existsSync, readFileSync } from 'node:fs'
+import { QUOTA_MAX_AGE_MS } from '../../shared/contracts/subscription.js'
+import { existsSync, readFileSync, statSync } from 'node:fs'
 import { homedir, userInfo } from 'node:os'
 import { join } from 'node:path'
 import { execFile, spawn, spawnSync } from 'node:child_process'
@@ -452,6 +453,16 @@ export interface CodexSubscriptionOptions {
 }
 
 export class CodexSubscriptionService implements SubscriptionReader {
+  private lastQuota: { result: unknown; capturedAt: number; identity: string } | null = null
+  private generation = 0
+
+  private authRevision(): string {
+    try {
+      const stat = statSync(join(this.homeDirectory, 'auth.json'))
+      return [stat.ino, stat.mtimeMs, stat.size].join('/')
+    } catch { return 'unavailable' }
+  }
+
   private readonly binaries: readonly string[]
   private readonly runSpawnSync: typeof spawnSync
   private readonly runSpawn: typeof spawn
@@ -468,29 +479,50 @@ export class CodexSubscriptionService implements SubscriptionReader {
   }
 
   async read(modelId?: string): Promise<CliSubscriptionUsage | null> {
-    if (hasThirdPartyCodexConfig(this.homeDirectory)) return null
+    const generation = ++this.generation
+    if (hasThirdPartyCodexConfig(this.homeDirectory)) {
+      this.lastQuota = null
+      return null
+    }
+    const identity = this.authRevision()
+    let timedOut = false
     try {
       this.command ??= (await detectBinary({ binaries: this.binaries, spawnSync: this.runSpawnSync })).command
       if (this.command === null) return null
       const rpc = new JsonRpcProcess({ command: this.command, args: ['app-server'], spawn: this.runSpawn })
       const controller = new AbortController()
-      const timer = setTimeout(() => controller.abort(), this.timeoutMs)
+      const timer = setTimeout(() => { timedOut = true; controller.abort() }, this.timeoutMs)
       try {
         await rpc.request('initialize', { clientInfo: { name: 'codingns4dsh', version: '0.1.1' }, capabilities: {} }, { signal: controller.signal })
         rpc.notify('initialized', {})
         const result = await rpc.request('account/rateLimits/read', {}, { signal: controller.signal })
-        return normalizeCodexSnapshot(result, modelId)
+        const usage = normalizeCodexSnapshot(result, modelId)
+        if (generation === this.generation) {
+          this.lastQuota = usage && identity === this.authRevision() ? { result, capturedAt: Date.parse(usage.capturedAt), identity } : null
+        }
+        return usage
       } finally {
         clearTimeout(timer)
         rpc.dispose()
       }
-    } catch {
-      return null
+    } catch (error) {
+      const last = this.lastQuota
+      const message = String(error)
+      const denied = /\b(?:401|403)\b|unauthori|forbidden|authenticat|sign in|login|logged in|invalid.grant|invalid.token|expired.token|verification required/i.test(message)
+      const transient = timedOut || /timeout|timed out|network|fetch failed|econn|eai_again|connection|socket|\b(?:429|5\d\d)\b/i.test(message)
+      if (denied || !transient || !last || last.identity !== this.authRevision() || Date.now() - last.capturedAt >= QUOTA_MAX_AGE_MS) {
+        if (generation === this.generation) this.lastQuota = null
+        return null
+      }
+      const usage = normalizeCodexSnapshot(last.result, modelId)
+      return usage && { ...usage, stale: true, resetCredits: null, capturedAt: new Date(last.capturedAt).toISOString() }
     }
   }
 
   /** 消耗一次 Codex 官方重置券；凭据始终留在 Codex 侧，Host 只中转协议结果。 */
   async reset(): Promise<CliSubscriptionResetResult> {
+    this.generation++
+    this.lastQuota = null
     if (hasThirdPartyCodexConfig(this.homeDirectory)) throw new Error('Codex 使用第三方配置，无法重置官方订阅')
     this.command ??= (await detectBinary({ binaries: this.binaries, spawnSync: this.runSpawnSync })).command
     if (this.command === null) throw new Error('未找到 Codex CLI，无法重置订阅')

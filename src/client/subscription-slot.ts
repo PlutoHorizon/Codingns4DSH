@@ -4,7 +4,7 @@ import { createPortal } from 'react-dom'
 import type { ReactElement, RefObject } from 'react'
 import type { SlotRegistry } from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-slots'
-import { isSubscriptionUsageFresh } from '../shared/contracts/subscription.js'
+import { isSubscriptionUsageFresh, QUOTA_MAX_AGE_MS } from '../shared/contracts/subscription.js'
 import type { CliSubscriptionGroup, CliSubscriptionGroupWindow, CliSubscriptionResetOutcome, CliSubscriptionResetResult, CliSubscriptionSnapshot, CliSubscriptionUsage, CliSubscriptionWindow, DeepseekUsage, MagpieQuota, MagpieQuotaWindow, MagpieUsageSnapshot, ProviderBalanceUsage, Sub2ApiModelUsage, Sub2ApiUsage, Sub2ApiUsagePoint } from '../shared/contracts/subscription.js'
 import type { MagpieUsageRequestPage } from '../shared/contracts/magpie-management.js'
 import { DEFAULT_SUBSCRIPTION_USAGE_SETTINGS } from '../shared/contracts/config.js'
@@ -384,7 +384,8 @@ function CommandCodeSubscriptionSlot(props: SubscriptionSlotProps): ReactElement
         // the previous Magpie snapshot is still valid. Do not let that second
         // read erase the visible Magpie subscription entry.
         const retained = includeRoute ? retainMagpieAfterRouteRefresh(snapshotRef.current, next) : next
-        if (retained !== null) subscriptionUsageCache.set(cacheKey, { usage: retained, capturedAt: Date.now() })
+        if (retained?.providerUsage?.stale || (!retained?.providerUsage && !retained?.magpie)) subscriptionUsageCache.delete(cacheKey)
+        else if (retained !== null) subscriptionUsageCache.set(cacheKey, { usage: retained, capturedAt: Date.now() })
         upstreamUnresolved = shouldResolveMagpieQuota(retained?.magpie)
         if (active) setSnapshot(retained)
       } catch {
@@ -556,6 +557,7 @@ function CommandCodeSubscriptionSlot(props: SubscriptionSlotProps): ReactElement
     )
   }
   const usage = snapshot.providerUsage
+  if (usage?.stale && clock - Date.parse(usage.capturedAt) >= QUOTA_MAX_AGE_MS) return null
   // 未拿到真实订阅数据时不占用底部栏空间；加载状态不能伪装成订阅存在。
   if (usage === null || (usage.sub2api === undefined && usage.deepseek === undefined && usage.providerBalance === undefined && resolveDisplayWindow(usage) === null)) return null
   const sub2api = usage.sub2api
@@ -564,7 +566,7 @@ function CommandCodeSubscriptionSlot(props: SubscriptionSlotProps): ReactElement
   const isNewApiProvider = providerBalance !== undefined && usage.provider?.capability === 'new-api'
   const displayWindow = sub2api === undefined && deepseek === undefined && providerBalance === undefined ? resolveDisplayWindow(usage) : null
   const remaining = displayWindow?.remainingPercent ?? null
-  const resetLabel = displayWindow === null ? null : formatCountdown(displayWindow.resetsAt, t, clock)
+  const resetLabel = usage.stale ? t('usage.cachedQuota', { time: new Date(usage.capturedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) }) : displayWindow === null ? null : formatCountdown(displayWindow.resetsAt, t, clock)
   const providerName = subscriptionProviderName(adapterId, providerId, usage, t)
   const deepseekBalance = deepseek === undefined ? null : selectDeepseekBalance(deepseek)
   const providerBalanceRemaining = providerBalance === undefined ? null : balancePercent(providerBalance.remaining, providerBalance.total)
@@ -576,7 +578,7 @@ function CommandCodeSubscriptionSlot(props: SubscriptionSlotProps): ReactElement
   const planTitle = adapterId === 'claude-code' && sub2api === undefined && deepseek === undefined && providerBalance === undefined && usage.planType
     ? (formatPlanType(usage.planType) || undefined)
     : undefined
-  const triggerTitle = planTitle === undefined ? groupTitle : groupTitle === undefined ? planTitle : `${planTitle} · ${groupTitle}`
+  const triggerTitle = usage.stale ? resetLabel : planTitle === undefined ? groupTitle : groupTitle === undefined ? planTitle : `${planTitle} · ${groupTitle}`
   const newApiHeadline = isNewApiProvider && providerBalance !== undefined ? formatNewApiHeadline(providerBalance) : null
   // 官方余额读取器可能没有可直连的 Provider Logo；此时统一回退到当前
   // 适配器注册的内置图标，ZCode 等 Agent 不再显示空 src 的破图。
@@ -646,7 +648,7 @@ function CommandCodeSubscriptionSlot(props: SubscriptionSlotProps): ReactElement
       onClick: () => setOpen((value) => !value),
       disabled: loading && usage === null,
       ...(triggerTitle === undefined ? {} : { title: triggerTitle }),
-      'aria-label': label,
+      'aria-label': usage.stale ? `${label} · ${resetLabel}` : label,
       'aria-expanded': open,
       style: subscriptionTriggerStyle,
     },

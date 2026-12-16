@@ -157,9 +157,11 @@ export function createCliAdaptersFeature(options: {
       // 用量查询超时统一生效；其他读取器随设置重建，AGY 保留缓存、在途查询和退避。
       const buildSubscriptions = (settings: CodingNsSettings | undefined): ProviderSubscriptionService => {
         const timeoutMs = normalizeSubscriptionUsageSettings(settings?.subscriptionUsage).timeoutSecs * 1000
-        antigravitySubscription.setTimeoutMs(timeoutMs)
+        const quotaTimeoutMs = Math.max(25_000, timeoutMs)
+        antigravitySubscription.setTimeoutMs(quotaTimeoutMs)
         return new ProviderSubscriptionService({
           commandCode: new CommandCodeSubscriptionService({ timeoutMs }), timeoutMs, antigravityService: antigravitySubscription,
+          codex: { timeoutMs: quotaTimeoutMs },
           zcode: { resolveRuntime: () => resolveZCodeDesktopRuntime(zcodeInstallDirectory) },
         })
       }

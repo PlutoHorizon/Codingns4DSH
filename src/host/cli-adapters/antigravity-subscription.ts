@@ -1,3 +1,4 @@
+import { QUOTA_MAX_AGE_MS } from '../../shared/contracts/subscription.js'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
@@ -112,6 +113,7 @@ export class AntigravitySubscriptionService {
       return snapshot === null || this.lifetime.signal.aborted ? null : this.buildUsage(snapshot, options.modelId)
     }
     if (this.now() < this.nextReadAt) {
+      if (this.cached && this.now() - this.cached.capturedAt >= QUOTA_MAX_AGE_MS) this.cached = null
       return this.cached === null ? null : this.buildUsage(this.cached, options.modelId)
     }
     this.pending = this.readQuotaFromCli()
@@ -167,7 +169,7 @@ export class AntigravitySubscriptionService {
       const result = await this.runUsageCommand(command, directory, env, logFile)
       if (this.lifetime.signal.aborted) return null
       // Refusals win even if a partial quota table was printed before the error.
-      if (isAntigravityUsageRefusal(result.stdout, result.stderr)) return this.fail(MAX_BACKOFF_MS)
+      if (isAntigravityUsageRefusal(result.stdout, result.stderr)) return this.fail(MAX_BACKOFF_MS, true)
       if (result.timedOut) return this.fail(TIMEOUT_BACKOFF_MS)
       if (result.code !== 0) return this.fail()
       const groups = parseAntigravityUsageOutput(result.stdout)
@@ -192,11 +194,15 @@ export class AntigravitySubscriptionService {
     }
   }
 
-  private fail(firstDelay = FAILURE_BACKOFF_MS): null {
-    this.cached = null
+  private fail(firstDelay = FAILURE_BACKOFF_MS, refused = false): QuotaSnapshot | null {
+    if (refused || (this.cached && this.now() - this.cached.capturedAt >= QUOTA_MAX_AGE_MS)) this.cached = null
+    if (refused) {
+      this.observedPlanType = null
+      this.observedPlanAt = 0
+    }
     this.failures += 1
     this.nextReadAt = this.now() + Math.min(firstDelay * 2 ** Math.min(this.failures - 1, 20), MAX_BACKOFF_MS)
-    return null
+    return this.cached
   }
 
   private runUsageCommand(command: string, cwd: string, env: NodeJS.ProcessEnv, logFile: string): Promise<CommandResult> {
@@ -253,6 +259,7 @@ export class AntigravitySubscriptionService {
     const accountName = snapshot.accountName
     return {
       authenticated: true,
+      ...(this.failures > 0 ? { stale: true } : {}),
       planType,
       primary,
       secondary,
@@ -287,7 +294,7 @@ function isAntigravityUsageRefusal(stdout: string, stderr: string): boolean {
     diagnostic = JSON.stringify([report?.error, report?.response])
   } catch { /* Legacy text includes CLI diagnostics alongside the quota table. */ }
   const output = `${diagnostic}\n${stderr}`
-  return /\b403\b|terms of service|TOS[_ -]VIOLATION|verification required|verify your account|not (?:logged|signed) in|unauthenticated|authentication required|login required|please (?:log|sign) in|sign in again|invalid_grant|未登录|需要验证/iu.test(output)
+  return /\b(?:401|403)\b|terms of service|TOS[_ -]VIOLATION|verification required|verify your account|not (?:logged|signed) in|unauthenticated|authentication required|login required|please (?:log|sign) in|sign in again|invalid_grant|未登录|需要验证/iu.test(output)
 }
 
 /**

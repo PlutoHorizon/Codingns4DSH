@@ -301,7 +301,7 @@ interface FakeCodexRequest {
 }
 
 /** 假 app-server：按请求回写 result 或 error，信封与 codex JSONL 协议一致。 */
-function createCodexService(handler: (request: FakeCodexRequest) => Record<string, unknown>): CodexSubscriptionService {
+function createCodexService(handler: (request: FakeCodexRequest) => Record<string, unknown> | null, timeoutMs = 8000): CodexSubscriptionService {
   const spawn = ((_command: string, _args: string[]) => {
     const stdout = new PassThrough()
     const stderr = new PassThrough()
@@ -314,6 +314,7 @@ function createCodexService(handler: (request: FakeCodexRequest) => Record<strin
           // 通知（initialized 等）没有 id，不产生响应。
           if (typeof request.id !== 'number') return
           const response = handler(request)
+          if (response === null) return
           if (response.error !== undefined) stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: request.id, error: response.error })}\n`)
           else stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: request.id, result: response })}\n`)
         },
@@ -324,6 +325,7 @@ function createCodexService(handler: (request: FakeCodexRequest) => Record<strin
   return new CodexSubscriptionService({
     homeDirectory: '/definitely/missing',
     binaries: ['fake-codex'],
+    timeoutMs,
     spawnSync: (() => ({ status: 0, stdout: 'codex 1.0.0', stderr: '' })) as never,
     spawn,
   })
@@ -417,5 +419,47 @@ test('Codex 多额度桶优先读取 codex 并在指定模型时切换到对应�
     assert.equal(sparkUsage?.primary?.remainingPercent, 95)
     assert.equal(sparkUsage?.secondary?.remainingPercent, 90)
     assert.equal(sparkUsage?.groups?.find(group => group.id === 'codex-spark')?.displayName, 'GPT-5.3-Codex-Spark')
+  })
+})
+
+test('Codex transient failure retains dated quota without reset credits, denial clears it', async () => {
+  await withoutOpenAiBaseUrl(async () => {
+    let error = ''
+    const service = createCodexService(request => {
+      if (request.method === 'initialize') return {}
+      if (error) return { error: { code: -1, message: error } }
+      return { rateLimits: { primary: { usedPercent: 20, windowDurationMins: 300 } } }
+    })
+    const first = await service.read()
+    assert.ok(first)
+    error = 'network timeout'
+    const cached = await service.read()
+    assert.equal(cached?.stale, true)
+    assert.equal(cached?.capturedAt, first.capturedAt)
+    assert.equal(cached?.resetCredits, null)
+    error = 'HTTP 401'
+    assert.equal(await service.read(), null)
+    error = 'timeout'
+    assert.equal(await service.read(), null)
+    error = ''
+    assert.ok(await service.read())
+  })
+})
+
+test('Codex stalled rateLimit RPC times out and recovers on the next query', async () => {
+  await withoutOpenAiBaseUrl(async () => {
+    let hang = false
+    const service = createCodexService(request => {
+      if (request.method === 'initialize') return {}
+      return hang ? null : { rateLimits: { primary: { usedPercent: 30, windowDurationMins: 300 } } }
+    }, 40)
+    const first = await service.read()
+    assert.ok(first)
+    hang = true
+    const stale = await service.read()
+    assert.equal(stale?.stale, true)
+    assert.equal(stale?.capturedAt, first.capturedAt)
+    hang = false
+    assert.equal((await service.read())?.primary?.remainingPercent, 70)
   })
 })
