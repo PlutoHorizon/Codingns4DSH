@@ -97,7 +97,7 @@ export class HistoryImportService {
         if (candidate.unavailable) { unavailable(candidate.unavailable); continue }
         let source: Transcript
         try {
-          source = await this.reader.resolve(route, signal)
+          source = await this.reader.resolve(route, signal, result)
           if (route.originalCwd && !old?.target && !(await stat(route.cwd).catch(() => null))?.isDirectory()) throw new Error('Codex 当前项目目录不可用')
         } catch (error) {
           signal.throwIfAborted()
@@ -135,7 +135,7 @@ export class HistoryImportService {
       const saved = this.saved(key)
       if (saved.dirty && !saved.target) throw new Error('上次原生续接中断，历史游标需要人工核对')
       const previous = JSON.parse(saved.source) as Transcript
-      const source = await this.reader.resolve(previous, signal)
+      const source = await this.reader.resolve(previous, signal, cursor)
       if (!saved.target && source.agent === 'codex') {
         const current = codexProjects(source.root, [source.providerSessionId]).get(source.providerSessionId)
         if ((current?.path ?? source.originalCwd ?? source.cwd) !== source.cwd) throw new Error('Codex 项目目录已改变，请刷新列表后确认导入路径')
@@ -191,7 +191,8 @@ export class HistoryImportService {
         let displayBytes = 0
         for (const message of state.imported.values()) displayBytes += Buffer.byteLength(message.text)
         for (const message of unique) if (!state.imported.has(historyMessageId(key,message.id))) displayBytes += Buffer.byteLength(message.text)
-        if (displayBytes > 32 * 1024 * 1024) throw new Error('历史展示文本达到 32 MiB 上限，已保留已导入部分；原始日志未修改')
+        const displayMiB = source.agent === 'codex' && source.bases?.length ? 48 : 32
+        if (displayBytes > displayMiB * 1024 * 1024) throw new Error(`历史展示文本达到 ${displayMiB} MiB 上限，已保留已导入部分；原始日志未修改`)
         const hash = await this.reader.prefix(snapshot, page.offset, signal, cursor)
         const stable = await this.reader.snapshot(source)
         if (stable.stamp !== page.stamp) throw new Error('原生历史仍在写入，请停止其他客户端后重试')

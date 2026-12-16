@@ -511,3 +511,72 @@ test('Codex 项目迁移后刷新未绑定缓存，导入前复核，已绑定�
     assert.deepEqual(paths,Array(6).fill(current))
   } finally {service.close();db.close();settings.close();await rm(root,{recursive:true,force:true})}
 })
+
+test('Codex forks verify unowned legacy history via native metadata and isolate scan caches', async () => {
+  const { DatabaseSync } = await import('node:sqlite')
+  const { realpath } = await import('node:fs/promises')
+  const f = await fixture()
+  try {
+    const root = await realpath(f.root)
+    const id = '11111111-1111-7111-8111-111111111111'
+    const parent = '22222222-2222-7222-8222-222222222222'
+    const path = (key: string) => join(root, 'sessions', '2026', 'rollout-2026-11-16T00-00-01-' + key + '.jsonl')
+    const db = new DatabaseSync(join(root, 'state_5.sqlite'))
+    try {
+      db.exec('CREATE TABLE threads(id TEXT PRIMARY KEY, rollout_path TEXT)')
+      for (const key of [id, parent]) db.prepare('INSERT INTO threads VALUES(?,?)').run(key, path(key))
+    } finally { db.close() }
+    const owner = { creator_user_id: 'user', creator_account_id: 'account' }
+    const header = (payload: object) => JSON.stringify({ type: 'session_meta', payload: { cwd: root, ...payload } }) + '\n'
+    async function seed(fields: object, fork = parent) {
+      const base = header({ id: parent, ...fields })
+      await writeFile(path(parent), base)
+      await writeFile(path(id), header({ id, ...owner, account_scoped: true, forked_from_id: fork,
+        history_base: { thread_id: parent, end_byte_offset: Buffer.byteLength(base) } }))
+    }
+    let calls = 0
+    const metadata = { id: parent, path: path(parent), cwd: root }
+    const reader = new NativeHistoryReader(f.reader.homes, async () => { calls++; return metadata })
+    await seed(owner)
+    const source = (await reader.inspect('codex', path(id)))!
+    assert.equal((await reader.resolve(source)).bases?.length, 1)
+    assert.equal(calls, 0)
+    await seed({ ...owner, creator_account_id: 'different' })
+    await assert.rejects(reader.resolve(source), /账号或用户 ID/)
+    await seed({ cwd: join(root, 'sessions') })
+    await assert.rejects(reader.resolve(source), /工作区/)
+    await seed({}, id)
+    await assert.rejects(reader.resolve(source), /分支关系/)
+    assert.equal(calls, 0)
+    await seed({})
+    const scan = {}
+    await reader.resolve(source, undefined, scan)
+    await reader.resolve(source, undefined, scan)
+    assert.equal(calls, 1)
+    metadata.id = id
+    await assert.rejects(reader.resolve(source), /原生父会话/)
+    assert.equal(calls, 2)
+    const denied = new NativeHistoryReader(f.reader.homes, async () => { throw Error('denied') })
+    await assert.rejects(denied.resolve(source), /denied/)
+  } finally { await rm(f.root, {recursive:true,force:true}) }
+})
+
+test('segmented history can exceed 256 MiB without raising per-file or total scan limits', async () => {
+  const { realpath, truncate } = await import('node:fs/promises')
+  const f = await fixture()
+  try {
+    const root = await realpath(f.root)
+    const source = (await f.reader.inspect('claude-code', await realpath(f.file)))!
+    const file = join(root, 'sessions', 'base.jsonl')
+    const end = 200 * 1024 * 1024
+    await writeFile(file, '')
+    await truncate(file, end)
+    await truncate(source.file, end)
+    const base = {file,end}
+    const chain = {...source, agent: 'codex' as const, bases:[base]}
+    assert.equal((await f.reader.snapshot(chain)).size, end * 2)
+    await assert.rejects(f.reader.snapshot({...chain,bases:Array(5).fill(base)}), /1 GiB/)
+    await truncate(source.file, 257 * 1024 * 1024)
+    await assert.rejects(f.reader.snapshot(chain), /单个历史分段/)
+  } finally { await rm(f.root, {recursive:true,force:true}) }
+})

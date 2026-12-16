@@ -1,3 +1,4 @@
+import { readCodexThread, type ThreadMetadata } from './history-codex-access.js'
 import { LOG_LIMIT, openHistoryFile, stampOf } from './history-files.js'
 import { historyTitle } from '../../shared/contracts/history-display.js'
 import { opendir, realpath, stat } from 'node:fs/promises'
@@ -10,6 +11,8 @@ import type { HistoryAgent, HistoryCandidate, HistoryMessage } from '../../share
 
 export const HISTORY_LINE_LIMIT = 32 * 1024 * 1024
 export const HISTORY_PAGE_BYTES = 1024 * 1024
+// Segments are paged individually. Keep the single-file and scratch limits independent.
+const CHAIN_LIMIT = 1024 * 1024 * 1024
 const textLimit = 32768
 const AGENT_CREATED = 'agent_created_thread'
 export function digest(value: string): string { return createHash('sha256').update(value).digest('hex') }
@@ -146,7 +149,7 @@ export class NativeHistoryReader {
   constructor(readonly homes: Record<HistoryAgent, string> = {
     'claude-code': process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'),
     codex: process.env.CODEX_HOME || join(homedir(), '.codex'),
-  }) {}
+  }, private readonly readThread = readCodexThread) {}
   async *files(directory: string, depth = 0): AsyncGenerator<string> {
     if (depth > 6) return
     let dir
@@ -253,7 +256,7 @@ export class NativeHistoryReader {
     return finish(null)
   }
   /** Find the current Codex head and follow its explicit byte-bounded history references. */
-  async resolve(source: Transcript, signal?: AbortSignal): Promise<Transcript> {
+  async resolve(source: Transcript, signal?: AbortSignal, operation: object = {}): Promise<Transcript> {
     if (source.agent !== 'codex') return source
     if (!existsSync(source.file) && rolloutId(source.file)) {
       source = { ...source, file: await this.checkedCodexPath(source.root, source.file) }
@@ -282,6 +285,18 @@ export class NativeHistoryReader {
     }
     const bases: HistoryBase[] = []
     const seen = new Set<string>([head])
+    const owners = new Map<string,string>()
+    const checkOwner = (meta: Record<string,unknown>) => {
+      for (const key of ['creator_user_id', 'creator_account_id']) {
+        const value = meta[key]
+        if (value == null) continue
+        if (typeof value !== 'string' || !value.trim()) throw new Error('Codex 历史账号字段无效')
+        if (owners.has(key) && owners.get(key) !== value) throw new Error('Codex 历史引用的账号或用户 ID 不一致')
+        owners.set(key, value)
+      }
+    }
+    if (header.history_base) checkOwner(header)
+    let child = header
     let reference = header.history_base
     while (reference != null) {
       signal?.throwIfAborted()
@@ -294,17 +309,27 @@ export class NativeHistoryReader {
       if (seen.has(file)) throw new Error('Codex 历史引用成环')
       seen.add(file)
       const base = await readRolloutHeader(file)
-      // A Codex fork can explicitly reference another thread's rollout.
-      // Admit it only within the same workspace and account ownership.
-      const scoped = header.account_scoped === true || base.account_scoped === true
-      const sameThread = base.id === source.providerSessionId
-      const knownOwner = typeof header.creator_user_id === 'string' && typeof header.creator_account_id === 'string'
-      const ownerMatches = !scoped || (header.account_scoped === true && base.account_scoped === true
-        && (sameThread || knownOwner)
-        && header.creator_user_id === base.creator_user_id && header.creator_account_id === base.creator_account_id)
-      if (typeof base.id !== 'string' || !ownerMatches || !await matchesOrigin(base.cwd)) {
-        throw new Error('Codex 历史引用跨账号或工作区，无法安全导入')
+      if (typeof base.id !== 'string' || !base.id || !await matchesOrigin(base.cwd)) {
+        throw new Error('Codex 历史引用的会话 ID 无效或工作区不一致')
       }
+      checkOwner(base)
+      const scoped = header.account_scoped === true || base.account_scoped === true
+      const full = (m: typeof header) => !!m.creator_user_id && !!m.creator_account_id
+      const sameScopedThread = header.id === base.id && header.account_scoped === true && base.account_scoped === true
+        && header.creator_user_id === base.creator_user_id && header.creator_account_id === base.creator_account_id
+      if (scoped && !sameScopedThread && !(full(header) && full(base))) {
+        // Only legacy, unmarked parents may be verified through the native index.
+        if (base.account_scoped != null || !full(header) || header.account_scoped !== true) {
+          throw new Error('Codex 受账号限制的历史缺少完整归属信息')
+        }
+        if (child.id !== base.id && child.forked_from_id !== base.id) {
+          throw new Error('Codex 旧历史与原生分支关系不一致')
+        }
+        if (child.id !== base.id || child.account_scoped === true || full(child)) {
+          await this.verifyLegacy(root, base.id, file, matchesOrigin, checkOwner, operation, signal)
+        }
+      }
+      child = base
       const { handle, close } = await openHistoryFile(file,signal,end)
       try {
         const boundary = Buffer.alloc(1)
@@ -316,6 +341,35 @@ export class NativeHistoryReader {
       reference = base.history_base
     }
     return { ...source, file: head, bases, modifiedAt: (await stat(head)).mtimeMs }
+  }
+
+  // Never persist access decisions. Share successful probes only across one scan or sync.
+  private readonly probes = new WeakMap<object, Map<string, ThreadMetadata>>()
+  private async verifyLegacy(root: string, id: string, file: string, matchesOrigin: (cwd: unknown) => Promise<boolean>,
+    checkOwner: (meta: Record<string, unknown>) => void, operation: object, signal?: AbortSignal) {
+    const indexed = codexHead(root, id)
+    if (!indexed) throw new Error('Codex 旧父会话缺少原生索引')
+    let current = await this.checkedCodexPath(root, indexed)
+    const cache = this.probes.get(operation) ?? new Map<string,ThreadMetadata>()
+    this.probes.set(operation, cache)
+    const thread = cache.get(id) ?? await this.readThread(root, id, signal)
+    if (thread?.id !== id || typeof thread.path !== 'string' || !await matchesOrigin(thread.cwd)
+      || await this.checkedCodexPath(root, thread.path) !== current) {
+      throw new Error('Codex 原生父会话与本地索引或工作区不一致')
+    }
+    cache.set(id, thread)
+    // A fork can point at a previous segment after the parent has advanced.
+    for (let depth = 0; depth <= 32; depth++) {
+      signal?.throwIfAborted()
+      if (current === file) return
+      const meta = await readRolloutHeader(current)
+      checkOwner(meta)
+      const next = meta.history_base?.thread_id
+      if (meta.id !== id || !await matchesOrigin(meta.cwd) || typeof next !== 'string'
+        || !new RegExp('^' + ROLLOUT_UUID + '$', 'iu').test(next)) break
+      current = await this.findRollout(root, next, signal)
+    }
+    throw new Error('Codex 旧分段不在原生父会话的历史链中')
   }
 
   private async checkedCodexPath(root: string, file: string): Promise<string> {
@@ -358,7 +412,8 @@ export class NativeHistoryReader {
       const identity = `${info.dev}:${info.ino}`
       spans.push({ file: path, start: size, size: end, identity, stamp: stampOf(info) })
       size += end
-      if (size > LOG_LIMIT) throw new Error('原生历史总大小超过 256 MiB')
+      if (end > LOG_LIMIT) throw new Error('单个历史分段超过 256 MiB')
+      if (size > CHAIN_LIMIT) throw new Error('原生历史引用链总大小超过 1 GiB')
     }
     const identity = spans.length === 1 ? spans[0]!.identity : digest(JSON.stringify(spans.map(part => [part.file, part.start, part.identity])))
     return { spans, size, identity, stamp: JSON.stringify(spans.map(part => [part.identity, part.stamp])) }
