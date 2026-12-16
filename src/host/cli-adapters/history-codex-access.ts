@@ -1,5 +1,4 @@
-import { detectBinary } from './binary-detection.js'
-import { codexCliCandidates } from './desktop-app-runtime.js'
+import { detectCodexBinary } from './codex-binary.js'
 import { JsonRpcProcess } from './json-rpc-process.js'
 
 export interface ThreadMetadata { id: string; cwd: string; path: string }
@@ -7,7 +6,7 @@ export interface ThreadMetadata { id: string; cwd: string; path: string }
 // Ask the signed-in CLI for metadata only. Never resume a thread or start a turn.
 export async function readCodexThread(root: string, threadId: string, abort?: AbortSignal): Promise<ThreadMetadata> {
   abort?.throwIfAborted()
-  const { command } = await detectBinary({ adapterId: 'codex', binaries: codexCliCandidates() })
+  const { command } = await detectCodexBinary()
   if (!command) throw new Error('找不到 Codex CLI，无法验证旧历史的访问权限')
   const timeout = AbortSignal.timeout(12000)
   const signal = abort ? AbortSignal.any([abort, timeout]) : timeout

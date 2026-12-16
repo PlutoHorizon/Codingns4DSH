@@ -2,6 +2,8 @@
 
 # CodingNS for DeepSeek Harness
 
+**定制分支 history.15** · [版本来源、改动与兼容范围](docs/history-15.md) · 此版本请从本分支构建，文中的 npm 徽章指向上游包。
+
 **在 DSH 中使用多种编程 Agent、管理项目、与智能助理交流，并随时远程访问工作台。**
 
 [![npm version](https://img.shields.io/npm/v/%40jingyi0605%2Fcodingns4dsh?logo=npm)](https://www.npmjs.com/package/@jingyi0605/codingns4dsh)
@@ -11,7 +13,7 @@
 
 **简体中文** · [English](README.en.md)
 
-**预发布版 `@jingyi0605/codingns4dsh@0.3.0-beta.1-history.14`** · DSH 最低版本 **`0.2.2-alpha.2`**（临时 Stage0 已验证 `0.2.2-rc.5` 和 `0.3.0-rc.1`；更新版本仅告警）· Node **`>= 24.9`** · macOS / Linux / Windows
+**预发布版 `@jingyi0605/codingns4dsh@0.3.0-beta.1-history.15`** · DSH 最低版本 **`0.2.2-alpha.2`**（临时 Stage0 已验证 `0.2.2-rc.5` 和 `0.3.0-rc.1`；更新版本仅告警）· Node **`>= 24.9`** · macOS / Linux / Windows
 
 本次验证使用 macOS 上两个隔离的 Stage0 Profile。`0.3.0-rc.1` 的 npm CLI 需用同一上游 tag 的 Cordis 组件才能启动；正式 Stage0 未切换。范围与限制见 [临时 Stage0 验收记录](docs/开发记录/20261122-DSH-0.2.3临时Stage0验收.md)。
 
@@ -259,7 +261,7 @@ DSH 原生会话的翻译默认关闭，可在会话模型选择菜单中开启�
 ### 使用内置 Web 配置
 
 ```bash
-dsh plugin --profile web add @jingyi0605/codingns4dsh@0.3.0-beta.1-history.14
+dsh plugin --profile web add @jingyi0605/codingns4dsh@0.3.0-beta.1-history.15
 dsh web
 ```
 
@@ -269,7 +271,7 @@ dsh web
 
 ```bash
 dsh codingns --from-default-profile web --dump-config
-dsh plugin --profile codingns add @jingyi0605/codingns4dsh@0.3.0-beta.1-history.14
+dsh plugin --profile codingns add @jingyi0605/codingns4dsh@0.3.0-beta.1-history.15
 dsh codingns
 ```
 

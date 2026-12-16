@@ -29,7 +29,7 @@ function fixture(size: number, groupSize = 1, native = false) {
   return { ctrl, webController, historyController, snapshot, delta, closed: () => closed }
 }
 
-for (const [size, group] of [[0, 1], [50, 1], [51, 1], [330, 10], [3213, 100], [6769, 100], [6769, 1]] as const) {
+for (const [size, group] of [[0, 1], [50, 1], [51, 1], [330, 10], [3213, 100], [6769, 100], [6769, 1], [24507, 100]] as const) {
   test('round trip imported events: ' + size + ', group ' + group, async () => {
     const f = fixture(size, group)
     const dispose = installHistoryPagination(f.ctrl)!

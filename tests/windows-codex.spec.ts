@@ -4,6 +4,7 @@ import { mkdtemp, mkdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, toNamespacedPath } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { detectCodexBinary } from '../data/build/dist/host/cli-adapters/codex-binary.js'
 import { CodexAppServerDriver } from '../data/build/dist/host/cli-adapters/codex-driver.js'
 import { NativeHistoryReader } from '../data/build/dist/host/cli-adapters/native-history-reader.js'
 
@@ -32,9 +33,7 @@ test('Windows Codex catalog accepts verbatim drive paths only in native session 
   assert.equal(candidates[0]?.file, await realpath(candidates[0]!.file))
 })
 
-test('Windows Codex discovery respects an explicit missing CLI override', {
-  skip: process.platform !== 'win32',
-}, async t => {
+test('Codex chat and legacy history probes respect an explicit missing CLI override', async t => {
   const key = 'CODINGNS_AGENT_CODEX_PATH'
   const previous = process.env[key]
   const root = await mkdtemp(join(tmpdir(), 'codex-override-'))
@@ -45,4 +44,5 @@ test('Windows Codex discovery respects an explicit missing CLI override', {
   })
   process.env[key] = join(root, 'missing.exe')
   assert.equal((await new CodexAppServerDriver().detect()).installed, false)
+  assert.equal((await detectCodexBinary()).command, null)
 })

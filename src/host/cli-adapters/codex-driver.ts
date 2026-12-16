@@ -6,7 +6,7 @@ import { basename, join, resolve } from 'node:path'
 import type { CodingNsAgentEvent, CodingNsAgentImageArtifact, CodingNsAgentQuestionResponse, CodingNsCliModelCatalog, CodingNsCliServiceTier, CodingNsAgentPermissionResponse, CodingNsCliSandboxMode, CodingNsCliTurnInput, CodingNsCliSkillDescriptor, CodingNsCliSkillListInput } from '../../shared/contracts/cli-adapter.js'
 import type { CodingNsCliCompactionInput, CodingNsCliCompactionResult, CodingNsCliDriver, CodingNsCliSessionForkInput, CodingNsCliSessionForkResult, CodingNsCliSessionProbeInput, CodingNsCliSessionProbeResult } from './driver.js'
 import { JsonRpcProcess, JsonRpcRequestError, type JsonRpcMessage } from './json-rpc-process.js'
-import { detectBinary, emptyCatalog, isRecord, textValue, usageChunk } from './rpc-driver-utils.js'
+import { emptyCatalog, isRecord, textValue, usageChunk } from './rpc-driver-utils.js'
 import { CODEX_CATALOG, isProviderDefaultModel } from './model-catalog.js'
 import { readLines } from './native-history-reader.js'
 import { probeStoredSession, readFirstJsonRecord } from './session-probe.js'
@@ -15,8 +15,7 @@ import { isQuestionEvent, questionAnswersRecord, readAgentQuestions } from './in
 import { codexBridgeArgs, codexBridgeDeveloperInstructions, codexComputerUseLaunchSettings, teamBridgeToken, type CodexComputerUseMode, type CodexComputerUseServerConfig } from '../cli-bridge/injections.js'
 import { CodexFileCitationNormalizer } from './codex-file-citations.js'
 import { CodexPerformanceTracker } from './codex-performance.js'
-import { readAdapterInstallLocationOverride } from './install-location-override.js'
-import { findWindowsCodex } from './windows-codex.js'
+import { detectCodexBinary } from './codex-binary.js'
 import { codexCliCandidates } from './desktop-app-runtime.js'
 
 export interface CodexAppServerDriverOptions {
@@ -252,13 +251,7 @@ export class CodexAppServerDriver implements CodingNsCliDriver {
   }
 
   async detect(): Promise<{ installed: boolean; version: string | null; command: string | null }> {
-    const adapterId = this.descriptor.id
-    let result = await detectBinary({ adapterId, binaries: this.binaries, spawnSync: this.runSpawnSync })
-    if (!result.installed && process.platform === 'win32' && this.allowDesktopFallback
-      && readAdapterInstallLocationOverride(adapterId) === null) {
-      const executable = await findWindowsCodex()
-      if (executable) result = await detectBinary({ adapterId, binaries: [executable], spawnSync: this.runSpawnSync })
-    }
+    const result = await detectCodexBinary(this.binaries, this.runSpawnSync, this.allowDesktopFallback)
     if (result.installed) {
       this.cachedBinary = result.command
       this.binaryFingerprint = JSON.stringify([result.command, result.version])

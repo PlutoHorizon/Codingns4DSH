@@ -2,6 +2,8 @@
 
 # CodingNS for DeepSeek Harness
 
+**Custom branch history.15** · [Changes and compatibility (Chinese)](docs/history-15.md) · Build this version from source. The npm badge links to the upstream package.
+
 **Use multiple coding Agents, manage projects, talk with your assistant, and access your DSH workbench remotely.**
 
 [![npm version](https://img.shields.io/npm/v/%40jingyi0605%2Fcodingns4dsh?logo=npm)](https://www.npmjs.com/package/@jingyi0605/codingns4dsh)
@@ -11,7 +13,7 @@
 
 [简体中文](README.md) · **English**
 
-**Prerelease `@jingyi0605/codingns4dsh@0.3.0-beta.1-history.14`** · DSH minimum **`0.2.2-alpha.2`** (temporary Stage0 tested on `0.2.2-rc.5` and `0.3.0-rc.1`; newer versions only warn) · Node **`>= 24.9`** · macOS / Linux / Windows
+**Prerelease `@jingyi0605/codingns4dsh@0.3.0-beta.1-history.15`** · DSH minimum **`0.2.2-alpha.2`** (temporary Stage0 tested on `0.2.2-rc.5` and `0.3.0-rc.1`; newer versions only warn) · Node **`>= 24.9`** · macOS / Linux / Windows
 
 Verification ran in two isolated Stage0 profiles on macOS. The `0.3.0-rc.1` npm CLI needed Cordis components built from the matching upstream tag. The existing Stage0 was not switched. See the [Stage0 verification notes](docs/开发记录/20261122-DSH-0.2.3临时Stage0验收.md) for scope and limitations.
 
@@ -240,7 +242,7 @@ The account menu shows login status, access method, connection latency and Host 
 ### Use the Built-in Web Profile
 
 ```bash
-dsh plugin --profile web add @jingyi0605/codingns4dsh@0.3.0-beta.1-history.14
+dsh plugin --profile web add @jingyi0605/codingns4dsh@0.3.0-beta.1-history.15
 dsh web
 ```
 
@@ -250,7 +252,7 @@ Create a separate environment from the built-in Web profile:
 
 ```bash
 dsh codingns --from-default-profile web --dump-config
-dsh plugin --profile codingns add @jingyi0605/codingns4dsh@0.3.0-beta.1-history.14
+dsh plugin --profile codingns add @jingyi0605/codingns4dsh@0.3.0-beta.1-history.15
 dsh codingns
 ```
 
