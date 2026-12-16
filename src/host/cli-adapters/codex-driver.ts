@@ -15,6 +15,8 @@ import { isQuestionEvent, questionAnswersRecord, readAgentQuestions } from './in
 import { codexBridgeArgs, codexBridgeDeveloperInstructions, codexComputerUseLaunchSettings, teamBridgeToken, type CodexComputerUseMode, type CodexComputerUseServerConfig } from '../cli-bridge/injections.js'
 import { CodexFileCitationNormalizer } from './codex-file-citations.js'
 import { CodexPerformanceTracker } from './codex-performance.js'
+import { readAdapterInstallLocationOverride } from './install-location-override.js'
+import { findWindowsCodex } from './windows-codex.js'
 import { codexCliCandidates } from './desktop-app-runtime.js'
 
 export interface CodexAppServerDriverOptions {
@@ -192,6 +194,7 @@ export class CodexAppServerDriver implements CodingNsCliDriver {
   // Codex 一个 Provider turn 可能同时包含多个工具调用。只有 assistant item
   // 切换后才分段，不能在每个工具完成后注入下一 step。
   readonly supportsSegmentedTurns = true
+  private readonly allowDesktopFallback: boolean
   private readonly binaries: readonly string[]
   private readonly runSpawnSync: typeof spawnSync
   private readonly runSpawn: typeof spawn
@@ -209,6 +212,7 @@ export class CodexAppServerDriver implements CodingNsCliDriver {
   private readonly startingSessions = new Map<string, Promise<CodexSession>>()
 
   constructor(options: CodexAppServerDriverOptions = {}) {
+    this.allowDesktopFallback = options.binaries === undefined && options.spawnSync === undefined
     this.binaries = options.binaries ?? codexCliCandidates()
     this.runSpawnSync = options.spawnSync ?? spawnSync
     this.runSpawn = options.spawn ?? spawn
@@ -248,7 +252,13 @@ export class CodexAppServerDriver implements CodingNsCliDriver {
   }
 
   async detect(): Promise<{ installed: boolean; version: string | null; command: string | null }> {
-    const result = await detectBinary({ adapterId: this.descriptor.id, binaries: this.binaries, spawnSync: this.runSpawnSync })
+    const adapterId = this.descriptor.id
+    let result = await detectBinary({ adapterId, binaries: this.binaries, spawnSync: this.runSpawnSync })
+    if (!result.installed && process.platform === 'win32' && this.allowDesktopFallback
+      && readAdapterInstallLocationOverride(adapterId) === null) {
+      const executable = await findWindowsCodex()
+      if (executable) result = await detectBinary({ adapterId, binaries: [executable], spawnSync: this.runSpawnSync })
+    }
     if (result.installed) {
       this.cachedBinary = result.command
       this.binaryFingerprint = JSON.stringify([result.command, result.version])

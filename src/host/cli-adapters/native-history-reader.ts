@@ -322,7 +322,11 @@ export class NativeHistoryReader {
     if (!isAbsolute(file)) throw new Error('Codex 日志路径无效')
     if (!existsSync(file)) file = file.endsWith('.zst') ? file.slice(0,-4) : file+'.zst'
     const path = await realpath(file)
-    if (path !== file || !['sessions', 'archived_sessions'].some(dir => inDirectory(join(root, dir), path))
+    // Windows Codex may store a verbatim drive path while realpath returns a DOS path.
+    // Compare only this exact alias. Never normalize away traversal or junctions.
+    const samePath = path === file || (process.platform === 'win32'
+      && /^[A-Za-z]:\\/.test(path) && file === '\\\\?\\' + path)
+    if (!samePath || !['sessions', 'archived_sessions'].some(dir => inDirectory(join(root, dir), path))
       || !rolloutId(path)) throw new Error('Codex 日志引用不在受支持的原生目录中')
     return path
   }
