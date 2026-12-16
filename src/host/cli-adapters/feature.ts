@@ -1,3 +1,4 @@
+import { installHistoryPagination } from './history-pagination.js'
 import { deriveChildNativeApprovalMode, deriveDshPermissionPreset, isNativeApprovalMode, resolveNativeApprovalPermission } from '../../shared/native-approval-modes.js'
 import {
   applyDshPermissionPreset,
@@ -285,6 +286,16 @@ export function createCliAdaptersFeature(options: {
       }
       const disposeForkAdapterBinding = bindForkAdapter(nativeSessions?.controller)
       if (disposeForkAdapterBinding !== undefined) context.resources.add(disposeForkAdapterBinding)
+      const paginationScope = context.services.dshContext?.inject?.(['sessionController'], (scoped) => {
+        const dispose = installHistoryPagination(scoped.get('sessionController'))
+        if (dispose) context.resources.add(dispose)
+        return dispose
+      })
+      if (paginationScope) context.resources.add(() => paginationScope.dispose())
+      else if (!context.services.dshContext?.inject) {
+        const dispose = installHistoryPagination(nativeSessions?.controller)
+        if (dispose) context.resources.add(dispose)
+      }
       const forkControllerScope = context.services.dshContext?.inject?.(['sessionController'], (scoped) => {
         const controller = asRecord(scoped.get('sessionController'))
         if (typeof controller?.fork !== 'function') return undefined
