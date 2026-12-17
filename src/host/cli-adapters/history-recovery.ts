@@ -23,6 +23,7 @@ function interruptedTurn(session: HistorySession): { endedAt: number; userText: 
   let turn: number | undefined
   let userText: string | undefined
   let attempts = 0
+  let diagnosticText = EXIT
   for (let index = session.seq - 1; index >= 0; index--) {
     const event = session.eventAt(index)
     if (event === undefined || event.type.startsWith('plugin:codingns/history-')) continue
@@ -30,7 +31,12 @@ function interruptedTurn(session: HistorySession): { endedAt: number; userText: 
     if (endedAt === undefined) {
       if (event.type !== 'turn/end') continue
       if (data?.reason?.kind !== 'error' || data.reason.error?.code !== 'PROVIDER_ERROR'
-        || data.reason.error?.message !== EXIT || !Number.isFinite(event.time)) return undefined
+        || !Number.isFinite(event.time)) return undefined
+      const message = data.reason.error.message
+      if (message === '请先完成历史导入/同步，再继续原生会话') continue
+      if (message !== EXIT && !(typeof message === 'string'
+        && /^thread [0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12} already has an active writer$/i.test(message))) return undefined
+      diagnosticText = message
       endedAt = event.time
       turn = data.turn
       continue
@@ -53,7 +59,7 @@ function interruptedTurn(session: HistorySession): { endedAt: number; userText: 
           || (item.chunk.type === 'block-start' && item.chunk.blockType !== 'text')
           || (item.chunk.type === 'block-end' && item.chunk.block?.type !== 'text')) return undefined
       }
-      if (diagnostic !== formatExecutionFailure('codex', EXIT)) return undefined
+      if (diagnostic !== formatExecutionFailure('codex', diagnosticText)) return undefined
     }
   }
 }
@@ -64,15 +70,48 @@ export async function planInterruptedCodexSync(
   signal: AbortSignal,
 ): Promise<{ page: HistoryPage; skipId?: string }> {
   const refuse = () => new Error('上次原生续接中断，现有记录不足以安全核对；已保留导入进度')
-  if (saved.prefixLength === saved.offset && saved.offset > 0 && sameHistoryLayout(previous, source)
-    && snapshot.identity === saved.identity && await verifiedQuotaTurn(source, snapshot, saved.offset, session, signal)
-    && await reader.prefix(snapshot, saved.offset, signal) === saved.prefix) {
-    return { page: { offset: snapshot.size, size: snapshot.size, identity: snapshot.identity, stamp: snapshot.stamp, partial: false, messages: [] } }
+  const quota = quotaTurn(session)
+  if (quota && source.agent === 'codex') {
+    if (!sameHistoryLayout(previous, source) || snapshot.identity !== saved.identity) throw new Error('额度恢复：日志布局已改变 [Q_LAYOUT]')
+    if (saved.prefixLength !== saved.offset || saved.offset <= 0 || await reader.prefix(snapshot, saved.offset, signal) !== saved.prefix) throw new Error('额度恢复：历史前缀不匹配 [Q_PREFIX]')
+    const boundary = await quotaBoundary(source,snapshot,saved.offset,session,signal)
+    if (typeof boundary !== 'number') throw new Error('额度恢复：未能安全匹配回合 ['+boundary+']')
+    // A later independent turn is not part of the failed live request.
+    // Return a verified cut; the standard sync loop imports the rest.
+    return {page:{offset:boundary,size:snapshot.size,identity:snapshot.identity,stamp:snapshot.stamp,partial:false,messages:[]}}
   }
   const failure = interruptedTurn(session)
-  if (source.agent !== 'codex' || !failure || saved.bytes !== saved.offset || !saved.offset || previous.file !== source.file) throw refuse()
+  if (source.agent !== 'codex' || !saved.offset || previous.file !== source.file) throw refuse()
+
+  if (!failure) {
+    let code = 'NO_END'
+    for (let i=session.seq-1;i>=0;i--) {
+      const e=session.eventAt(i)
+      if(e?.type!=='turn/end')continue
+      const reason=e.data?.reason
+      const msg=reason?.error?.message
+      if(msg==='请先完成历史导入/同步，再继续原生会话')continue
+      const categories=['completed','interrupted','blocked','max-tokens']
+      code=categories.includes(reason?.kind)?reason.kind:'OTHER_END'
+      if(reason?.kind==='error')code=reason.error?.code!=='PROVIDER_ERROR'?'NON_PROVIDER':
+        msg===EXIT?'EXIT_FORMAT':/already has an active writer/.test(msg)?'WRITER_FORMAT':
+        quotaError.test(msg)?'QUOTA_FORMAT':/历史|同步/.test(msg)?'SYNC_ERROR':
+        /timeout|timed out|超时/i.test(msg)?'TIMEOUT':/interrupt|中断|取消|cancel/i.test(msg)?'CANCEL':
+        /退出|exit/i.test(msg)?'EXIT_OTHER':'OTHER_PROVIDER'
+      break
+    }
+    throw new Error('未能确认上次续接，保留同步位置 ['+code+']')
+  }
+  // Live turns advance offset without increasing the imported byte counter.
+  // Never replay the already projected live turns as imported messages.
+  const mixed = saved.bytes !== saved.offset
+  if (mixed && (!Number.isSafeInteger(saved.bytes) || saved.bytes < 0 || saved.bytes > saved.offset
+    || saved.prefixLength !== saved.offset || !sameHistoryLayout(previous, source)
+    || snapshot.identity !== saved.identity || saved.offset < snapshot.spans.at(-1)!.start
+    || saved.offset >= snapshot.size)) throw refuse()
   const old = await reader.snapshot(previous)
-  if (old.identity !== saved.identity || await reader.prefix(old, saved.prefixLength, signal) !== saved.prefix) throw refuse()
+  if (old.identity !== saved.identity || (mixed && old.stamp !== snapshot.stamp)
+    || await reader.prefix(old, saved.prefixLength, signal) !== saved.prefix) throw refuse()
 
   // The old single-file import predates chain-wide offsets. Keep those IDs
   // when replaying the retained head prefix, including records without IDs.
@@ -90,7 +129,7 @@ export async function planInterruptedCodexSync(
     if (raw.stamp !== snapshot.spans.at(-1)!.stamp || raw.partial && raw.offset === at) throw new Error('Codex 日志仍在写入，请在会话空闲后再同步')
     for (const line of raw.lines) {
       if (!seenNativeDelta) {
-        if (!(Date.parse(line.value.timestamp) > failure.endedAt)) throw refuse()
+        if (!(Date.parse(line.value.timestamp) > failure.endedAt)) throw new Error('原生日志在上次续接结束前已有写入；无法排除重复，已保留同步位置')
         seenNativeDelta = true
       }
       if (line.value.type === 'event_msg') {
@@ -121,7 +160,15 @@ export async function planInterruptedCodexSync(
   const messages: HistoryMessage[] = []
   const matched = new Set<string>()
   const pending = new Map<string, string>()
-  let offset = 0
+  let offset = mixed ? saved.offset : 0
+  if (mixed) {
+    // Prefix hash protects the exact previously committed bytes. Check that
+    // the corresponding projections still exist before accepting the tail.
+    for (const id of known.keys()) {
+      if (!displayed.has(historyMessageId(saved.key, id))) throw refuse()
+      matched.add(id)
+    }
+  }
   let budget = 0
   let final: HistoryPage | undefined
   while (offset < snapshot.size) {
@@ -180,40 +227,56 @@ function quotaTurn(session: HistorySession) {
 export async function verifiedQuotaTurn(
   source: Transcript, snapshot: HistorySnapshot, offset: number, session: HistorySession, signal?: AbortSignal,
 ): Promise<boolean> {
-  if (source.agent !== 'codex' || snapshot.size - offset > 32 * 1024 * 1024) return false
+  return await quotaBoundary(source,snapshot,offset,session,signal) === snapshot.size
+}
+
+async function quotaBoundary(
+  source: Transcript, snapshot: HistorySnapshot, offset: number, session: HistorySession, signal?: AbortSignal,
+): Promise<number|string> {
+  if (source.agent !== 'codex' || snapshot.size - offset > 32 * 1024 * 1024) return 'Q_HEAD'
   const failure = quotaTurn(session)
   const head = snapshot.spans.at(-1)
-  if (!failure || !head || offset < head.start || offset > snapshot.size) return false
-  if (offset === snapshot.size) return true
+  if (!failure || !head || offset < head.start || offset > snapshot.size) return 'Q_HEAD'
+  if (offset === snapshot.size) return snapshot.size
   let id: string | undefined, matched = false, terminal = false
   let at = offset - head.start
   while (at < head.size) {
     const raw = await readLines(head.file, at, undefined, signal)
-    if (raw.partial || raw.offset <= at || raw.stamp !== head.stamp) return false
+    if (raw.partial || raw.offset <= at || raw.stamp !== head.stamp) return 'Q_PARTIAL'
     for (const {value, start} of raw.lines) {
       const time = Date.parse(value.timestamp)
-      if (!(time >= failure.start - 2000 && time <= failure.end + 2000)) return false
+      // Codex may append a bookkeeping event well after a terminal quota
+      // error, even before the next task_started. Commit only the verified
+      // prefix. The ordinary importer owns this event and all later records.
+      if (matched && terminal && time > failure.end && value.type === 'event_msg') {
+        const p = value.payload
+        const nextTurn = p?.type === 'task_started' && typeof p.turn_id === 'string' && p.turn_id && p.turn_id !== id
+        if (nextTurn || (time > failure.end + 2000 && typeof p?.type === 'string' && p.type !== 'task_started')) {
+          return head.start + start
+        }
+      }
+      if (!(time >= failure.start - 2000 && time <= failure.end + 2000)) return 'Q_TIME'
       const p = value.payload
       if (value.type === 'event_msg') {
         if (p?.type === 'task_started') {
-          if (id || typeof p.turn_id !== 'string' || !p.turn_id) return false
+          if (id || typeof p.turn_id !== 'string' || !p.turn_id) return 'Q_DUP'
           id = p.turn_id
         }
-        if (p?.turn_id && p.turn_id !== id) return false
+        if (p?.turn_id && p.turn_id !== id) return 'Q_ID'
         if (p?.type === 'task_complete' || p?.type === 'turn_aborted' ||
             (p?.type === 'error' && (quotaError.test(p.message) || p.codex_error_info === 'usage_limit_exceeded'))) {
-          if (!id || !matched || (p.type !== 'error' && p.turn_id !== id)) return false
+          if (!id || !matched || (p.type !== 'error' && p.turn_id !== id)) return 'Q_TERM'
           terminal = true
         }
       }
       for (const message of decodeRecord('codex', value, start)) {
-        if (terminal) return false
+        if (terminal) return 'Q_AFTER'
         if (message.role !== 'user' || isHistoryContext(message.text)) continue
-        if (!id || matched || message.text.trim() !== failure.prompt) return false
+        if (!id || matched || message.text.trim() !== failure.prompt) return 'Q_USER'
         matched = true
       }
     }
     at = raw.offset
   }
-  return matched && terminal
+  return matched && terminal ? snapshot.size : matched ? 'Q_OPEN' : 'Q_MISSING'
 }
