@@ -13,13 +13,17 @@ import { historySession, inspectHistorySession, appendHistoryPage, historyMessag
 import type { CodingNsNativeSessionBridge } from '../native-session-bridge.js'
 import type { CodingNsCliAdapterRegistry } from './registry.js'
 import type { HistoryAgent, HistoryImportResult, HistorySyncJob } from '../../shared/contracts/history-import.js'
-import { planInterruptedCodexSync } from './history-recovery.js'
+import { planInterruptedCodexSync, verifiedQuotaTurn } from './history-recovery.js'
 
 interface Saved { key: string; source: string; target: string | null; offset: number; identity: string; prefix: string; prefixLength: number; complete: number; bytes: number; dirty: number }
 // Before the first commit a failed attempt may have left an empty DSH session
 // whose immutable cwd belongs to the old Codex project. Never reuse it after a move.
 // Keep the native key (and therefore message IDs and cursors) independent of cwd.
-function historyTargetId(key: string, source: Transcript) {
+function historyTargetId(db: DatabaseSync, key: string, source: Transcript) {
+  // A disposed Agent may still occupy its former ID. Rotate only after deletion,
+  // keeping failed first-page retries deterministic across host restarts.
+  const generation = db.prepare('SELECT nonce FROM generations WHERE source=?').get(key)
+  if (generation) key = digest(JSON.stringify([key, generation.nonce]))
   const seed = source.originalCwd ? digest(JSON.stringify([key, source.cwd])) : key
   return `session-${seed.slice(0,8)}-${seed.slice(8,12)}-${seed.slice(12,16)}-${seed.slice(16,20)}-${seed.slice(20,32)}`
 }
@@ -29,6 +33,24 @@ export class HistoryImportService {
   private syncJob: HistorySyncJob | undefined
   private pauseSync = false
   private db: DatabaseSync | undefined
+  // A separate SQLite writer lease spans the native turn, not a transaction
+  // on the ledger. A crashed host releases it without clearing the dirty bit.
+  private liveLease: DatabaseSync | undefined
+  private acquireLease() {
+    const lease = new DatabaseSync(join(this.root, 'activity.sqlite'))
+    try { lease.exec('BEGIN IMMEDIATE'); return lease }
+    catch (error) {
+      lease.close()
+      if ((error as {errcode?: number}).errcode === 5) throw new Error('其他宿主正在导入或续聊，请稍后重试')
+      throw error
+    }
+  }
+  private releaseTurn(target: string) {
+    this.finishedTargets.delete(target)
+    this.liveTargets.delete(target)
+    this.liveLease?.close()
+    this.liveLease = undefined
+  }
   private disposed = false
   private readonly lifetime = new AbortController()
   private readonly active = new Set<string>()
@@ -45,18 +67,45 @@ export class HistoryImportService {
     this.db.exec(`PRAGMA busy_timeout=1000;
       PRAGMA max_page_count=16384;
       CREATE TABLE IF NOT EXISTS sources(key TEXT PRIMARY KEY,source TEXT NOT NULL,target TEXT UNIQUE,offset INTEGER NOT NULL DEFAULT 0,identity TEXT NOT NULL DEFAULT '',prefix TEXT NOT NULL DEFAULT '',prefixLength INTEGER NOT NULL DEFAULT 0,complete INTEGER NOT NULL DEFAULT 0,bytes INTEGER NOT NULL DEFAULT 0,dirty INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE IF NOT EXISTS generations(source TEXT PRIMARY KEY,nonce TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS messages(source TEXT NOT NULL,id TEXT NOT NULL,hash TEXT NOT NULL,PRIMARY KEY(source,id));`)
     return this.db
   }
-  close() { this.disposed = true; this.lifetime.abort(); if (!this.active.size) { this.db?.close(); this.db = undefined } }
+  close() {
+    this.disposed = true
+    this.lifetime.abort()
+    if (!this.active.size) {
+      this.liveLease?.close()
+      this.liveLease = undefined
+      this.db?.close()
+      this.db = undefined
+    }
+  }
   private saved(key: string) { const row = this.database().prepare('SELECT * FROM sources WHERE key=?').get(key) as unknown as Saved | undefined; if (!row) throw new Error('请先发现并选择原生会话'); return row }
   private async exclusive<T>(key: string, task: () => Promise<T>): Promise<T> {
     if (this.active.has(key) || this.active.size >= 1) throw new Error('历史任务正在运行，请稍后重试（导入任务串行）')
     const db = this.database()
+    const lease = this.liveLease ? undefined : this.acquireLease()
     this.active.add(key)
     // A SQLite write transaction serializes separate Host processes too; no unbounded queue.
     try { db.exec('BEGIN IMMEDIATE'); try { const result = await task(); db.exec('COMMIT'); return result } catch (e) { db.exec('ROLLBACK'); throw e } }
-    finally { this.active.delete(key); if (this.disposed && !this.active.size) { this.db?.close(); this.db = undefined } }
+    finally { lease?.close(); this.active.delete(key); if (this.disposed && !this.active.size) { this.db?.close(); this.db = undefined } }
+  }
+  private async deleted(target: string, strict = false) {
+    if (!this.native?.historyTargetDeleted || this.liveTargets.has(target)) return false
+    try {
+      return await this.native.historyTargetDeleted(target)
+    } catch (error) {
+      if (strict) throw new Error('无法核对 DSH 目标会话，已停止同步', { cause: error })
+      // Missing services, I/O failures and unavailable storage are not proof of deletion.
+      return false
+    }
+  }
+  async importedPage(cursor = 0) {
+    const page = this.imported(cursor)
+    const sessions = []
+    for (const row of page.sessions) if (!await this.deleted(row.targetSessionId)) sessions.push(row)
+    return { ...page, sessions }
   }
   async discover(agent: HistoryAgent, cursor = 0, signal?: AbortSignal, primary = false) {
     if (this.liveTargets.size) throw new Error('导入会话正在续接或保存，请稍后读取历史')
@@ -72,7 +121,8 @@ export class HistoryImportService {
       for (const candidate of result.candidates) {
         if (seen.has(candidate.key)) continue
         const {preview, ...metadata} = candidate
-        const old = this.database().prepare('SELECT * FROM sources WHERE key=?').get(candidate.key) as unknown as Saved | undefined
+        const stored = db.prepare('SELECT * FROM sources WHERE key=?').get(candidate.key) as unknown as Saved | undefined
+        const old = stored?.target && await this.deleted(stored.target) ? undefined : stored
         const previous = old ? JSON.parse(old.source) as Transcript : metadata
         const project = projects?.get(candidate.providerSessionId)
         // Keep the original log path separate from the workspace chosen for DSH.
@@ -112,6 +162,18 @@ export class HistoryImportService {
         // A canonical Codex head can appear again in another discovery page.
         // Keep its durable cursor until the sync transaction validates the transition.
         seen.add(candidate.key)
+        if (stored?.target && !old) {
+          if (this.syncJob?.state === 'running' && this.syncJob.key === stored.key) throw new Error('历史导入正在运行，请稍后刷新')
+          const prior = JSON.parse(stored.source) as Transcript
+          this.native?.assertHistoryWritable?.()
+          await this.registry.forgetDeletedHistoryTarget?.(stored.target, prior.agent, prior.providerSessionId)
+          // Only retire the cursor and hashes after resolving a valid replacement.
+          // Discovery and replacement share the same SQLite transaction.
+          db.prepare('INSERT OR REPLACE INTO generations(source,nonce) VALUES(?,?)').run(stored.key, randomUUID())
+          db.prepare('DELETE FROM messages WHERE source=?').run(stored.key)
+          db.prepare('DELETE FROM sources WHERE key=? AND target=?').run(stored.key, stored.target)
+          sourceCount--
+        }
         if (!old && ++sourceCount > 10000) throw new Error('历史索引达到 10000 个会话上限')
         if (!old) db.prepare('INSERT INTO sources(key,source) VALUES(?,?)').run(source.key, JSON.stringify(source))
         else if (!old.target && (route.cwd !== previous.cwd || route.projectName !== previous.projectName)) {
@@ -133,6 +195,7 @@ export class HistoryImportService {
       signal?.throwIfAborted()
       this.native?.assertHistoryWritable?.()
       const saved = this.saved(key)
+      if (saved.target && await this.deleted(saved.target, true)) throw new Error('目标 DSH 会话已删除，请刷新外部历史列表后重新导入')
       if (saved.dirty && !saved.target) throw new Error('上次原生续接中断，历史游标需要人工核对')
       const previous = JSON.parse(saved.source) as Transcript
       const source = await this.reader.resolve(previous, signal, cursor)
@@ -143,7 +206,7 @@ export class HistoryImportService {
       const snapshot = await this.reader.snapshot(source)
       const offset = saved.dirty ? saved.offset : await this.syncOffset(saved, previous, source, snapshot, signal, cursor)
       const automatic = requestedTarget === undefined
-      const target = requestedTarget ?? saved.target ?? historyTargetId(key, source)
+      const target = requestedTarget ?? saved.target ?? historyTargetId(this.database(), key, source)
       if (automatic) {
         if (!this.native?.attachHistoryWorkspace) throw new Error('DSH 缺少自动创建历史工作区的能力')
         if (!isAbsolute(source.cwd)) throw new Error('原生历史缺少有效的绝对工作目录，无法自动导入')
@@ -157,13 +220,19 @@ export class HistoryImportService {
       if (saved.target && saved.target !== target) throw new Error(`该历史已导入 DSH 会话 ${saved.target}，请打开原会话刷新`)
       return this.registry.withHistoryImport(target, async () => {
         if (automatic && !saved.target) await this.native?.ensureHistoryWorkspace?.(source.cwd)
-        if (!this.native || await this.native.ensure(target, source.cwd) !== target) throw new Error('无法加载 DSH 目标会话')
+        if (!this.native || await this.native.ensure(target, source.cwd, !saved.target) !== target) throw new Error('无法加载 DSH 目标会话')
         if (!this.native.maintainHistory) throw new Error('DSH 缺少历史维护能力')
         return this.native.maintainHistory(target, async () => {
-        if (this.native!.formatVersion?.(target) !== 4) throw new Error('历史导入仅支持 DSH v4 会话格式')
-        const session = historySession(this.native!.get(target)), state = inspectHistorySession(session)
+        const activeSession = this.native!.get(target)
+        if (!activeSession) throw new Error('DSH 未加载目标会话，已停止导入。请刷新历史列表后重试')
+        const format = this.native!.formatVersion?.(target)
+        if (format !== 4) throw new Error(`历史导入仅支持 DSH v4 会话格式，当前为 ${format ?? '未知'}`)
+        const session = historySession(activeSession), state = inspectHistorySession(session)
         const header = (this.native!.get(target) as {header?:{cwd?:string}})?.header
         if (header?.cwd && await realpath(header.cwd) !== await realpath(source.cwd)) throw new Error(`DSH 会话目录与导入目录不一致，已停止写入。会话目录为 ${header.cwd}，导入目录为 ${source.cwd}`)
+        if (saved.target && !state.imported.size && this.database().prepare('SELECT 1 FROM messages WHERE source=? LIMIT 1').get(key)) {
+          throw new Error('DSH 会话缺少已导入的历史，拒绝从旧游标继续')
+        }
         const bound = this.registry.getSession(target)
         const owned = state.imported.size > 0 && bound.providerSessionId === source.providerSessionId && bound.adapterId === source.agent
         if (!saved.target && state.hasContent && !owned) throw new Error('请在空白 DSH 会话导入，避免混入其他上下文')
@@ -171,7 +240,10 @@ export class HistoryImportService {
         const other = this.registry.providerHistoryOwner(source.agent, source.providerSessionId, target)
         if (other) throw new Error(`原生会话已绑定 ${other}，拒绝重复导入`)
         const db = this.database()
-        const oldMessages = saved.dirty
+        const unchanged = saved.dirty && saved.complete && saved.prefixLength === saved.offset
+          && sameHistoryLayout(previous, source) && snapshot.identity === saved.identity && snapshot.size === saved.offset
+          && await this.reader.prefix(snapshot, saved.offset, signal, cursor) === saved.prefix
+        const oldMessages = saved.dirty && !unchanged
           ? new Map(db.prepare('SELECT id,hash FROM messages WHERE source=?').all(key)
             .map(row => [String(row.id), String(row.hash)]))
           : undefined
@@ -194,8 +266,12 @@ export class HistoryImportService {
         const displayMiB = source.agent === 'codex' && source.bases?.length ? 48 : 32
         if (displayBytes > displayMiB * 1024 * 1024) throw new Error(`历史展示文本达到 ${displayMiB} MiB 上限，已保留已导入部分；原始日志未修改`)
         const hash = await this.reader.prefix(snapshot, page.offset, signal, cursor)
-        const stable = await this.reader.snapshot(source)
-        if (stable.stamp !== page.stamp) throw new Error('原生历史仍在写入，请停止其他客户端后重试')
+        const assertStable = async () => {
+          signal.throwIfAborted()
+          const stable = await this.reader.snapshot(source)
+          if (stable.stamp !== page.stamp || stable.identity !== page.identity) throw new Error('原生历史仍在写入，请停止其他客户端后重试')
+        }
+        await assertStable()
         // Persist binding before publishing historical events. A retry recovers via stable message IDs.
         if (bound.adapterId !== source.agent || bound.providerSessionId !== source.providerSessionId || bound.rawStoreRef !== source.file) {
           const sameBinding = bound.adapterId === source.agent && bound.providerSessionId === source.providerSessionId
@@ -222,6 +298,9 @@ export class HistoryImportService {
         if (resolvedTitle && source.title === source.providerSessionId) source.title = resolvedTitle
         await this.native!.flush(target)
         if (automatic) await this.native!.attachHistoryWorkspace!(target,source.cwd)
+        // Host flush/attachment can yield to external writers. Stable message
+        // IDs make retries idempotent even if the host already persisted a page.
+        await assertStable()
         for (const message of unique) insert.run(key, message.id, pageHashes.get(message.id)!)
         const complete = page.offset === page.size && !page.partial
         const importedBytes = saved.bytes + page.offset - offset
@@ -301,18 +380,20 @@ export class HistoryImportService {
     if (!saved) return
     if (this.active.size) throw new Error('历史操作正在进行，请稍后发送')
     if (this.liveTargets.size) throw new Error('另一导入会话正在续接或保存，请稍后发送')
+    this.liveLease = this.acquireLease()
     this.liveTargets.add(target)
     try {
-    const bound = this.registry.getSession(target), expected = JSON.parse(saved.source) as Transcript
-    if (bound.adapterId !== expected.agent || bound.providerSessionId !== expected.providerSessionId) throw new Error('导入会话绑定已改变，拒绝续接')
-    if (!saved.complete || saved.dirty) throw new Error('请先完成历史导入/同步，再继续原生会话')
-    const source = await this.reader.resolve(expected)
-    const snapshot = await this.reader.snapshot(source)
-    if (!sameHistoryLayout(expected, source) || snapshot.size !== saved.offset || snapshot.identity !== saved.identity
-      || await this.reader.prefix(snapshot, saved.prefixLength) !== saved.prefix) throw new Error('原生历史有变化，请先手动同步，再发送消息')
-    const claimed = this.database().prepare('UPDATE sources SET dirty=1 WHERE key=? AND dirty=0 AND offset=? AND prefix=?').run(saved.key,saved.offset,saved.prefix)
-    if (claimed.changes !== 1) throw new Error('原生会话已被其他进程修改，请重新同步')
-    } catch (error) { this.liveTargets.delete(target); throw error }
+      const bound = this.registry.getSession(target), expected = JSON.parse(saved.source) as Transcript
+      if (bound.adapterId !== expected.agent || bound.providerSessionId !== expected.providerSessionId) throw new Error('导入会话绑定已改变，拒绝续接')
+      if (!saved.complete || saved.dirty) throw new Error('请先完成历史导入/同步，再继续原生会话')
+      const source = await this.reader.resolve(expected)
+      const snapshot = await this.reader.snapshot(source)
+      if (!sameHistoryLayout(expected, source) || snapshot.size !== saved.offset || snapshot.identity !== saved.identity
+        || await this.reader.prefix(snapshot, saved.prefixLength) !== saved.prefix
+        || (await this.reader.snapshot(source)).stamp !== snapshot.stamp) throw new Error('原生历史有变化，请先手动同步，再发送消息')
+      const claimed = this.database().prepare('UPDATE sources SET dirty=1 WHERE key=? AND target=? AND complete=1 AND dirty=0 AND offset=? AND prefix=? AND identity=?').run(saved.key,target,saved.offset,saved.prefix,saved.identity)
+      if (claimed.changes !== 1) throw new Error('原生会话已被其他进程修改，请重新同步')
+    } catch (error) { this.releaseTurn(target); throw error }
   }
   driverFinished(target: string, succeeded: boolean) {
     if (this.liveTargets.has(target) && succeeded) this.finishedTargets.add(target)
@@ -320,37 +401,43 @@ export class HistoryImportService {
   async afterTurn(target: string) {
     // Only a turn admitted by this process may advance the live cursor. Failed
     // beforeTurn calls and imported historical turn/end events must never do so.
-    if (this.disposed || !this.liveTargets.has(target)) return
-    if (!this.db && !existsSync(join(this.root, 'index.sqlite'))) return
-    const saved = this.database().prepare('SELECT * FROM sources WHERE target=? AND dirty=1').get(target) as unknown as Saved | undefined
-    if (!saved) return
-    const succeeded = this.finishedTargets.delete(target)
-    try { return await this.exclusive(saved.key, async () => {
-      await this.native?.flush(target)
-      await this.registry.releaseHistorySession(target)
-      const previous = JSON.parse(saved.source) as Transcript
-      const source = await this.reader.resolve(previous)
-      const snapshot = await this.reader.snapshot(source)
-      if (await this.reader.prefix(snapshot, saved.prefixLength) !== saved.prefix) {
-        throw new Error('原生历史前缀已改变，保留恢复标记')
-      }
-      if (sameHistoryLayout(previous, source) && snapshot.identity !== saved.identity) {
-        throw new Error('原生日志已替换，保留恢复标记')
-      }
-      if (!succeeded && (snapshot.size !== saved.offset || !sameHistoryLayout(previous, source))) return
-      // A failed startup that left the complete transcript untouched is safe
-      // to retry. A changed file after failure still needs reconciliation.
-      if (snapshot.size - saved.offset > 32 * 1024 * 1024) throw new Error('原生回合日志过大，保留恢复标记')
-      let offset = saved.offset
-      while (offset < snapshot.size) {
-        const page = await this.reader.page(source, offset, undefined, snapshot)
-        if (page.offset <= offset) throw new Error('原生回合结束后日志尚未完整；保留恢复标记')
-        offset = page.offset
-      }
-      const hash = await this.reader.prefix(snapshot, offset)
-      if ((await this.reader.snapshot(source)).stamp !== snapshot.stamp) throw new Error('续聊期间日志仍在写入')
-      this.database().prepare('UPDATE sources SET source=?,offset=?,identity=?,prefix=?,prefixLength=?,complete=1,dirty=0 WHERE key=?')
-        .run(JSON.stringify(source), offset, snapshot.identity, hash, offset, saved.key)
-    }) } finally { this.liveTargets.delete(target) }
+    if (this.disposed || !this.liveTargets.has(target) || this.active.size) return
+    try {
+      if (!this.db && !existsSync(join(this.root, 'index.sqlite'))) return
+      const saved = this.database().prepare('SELECT * FROM sources WHERE target=? AND dirty=1').get(target) as unknown as Saved | undefined
+      if (!saved) return
+      const succeeded = this.finishedTargets.delete(target)
+      return await this.exclusive(saved.key, async () => {
+        await this.native?.flush(target)
+        await this.registry.releaseHistorySession(target)
+        const previous = JSON.parse(saved.source) as Transcript
+        const source = await this.reader.resolve(previous)
+        const snapshot = await this.reader.snapshot(source)
+        if (await this.reader.prefix(snapshot, saved.prefixLength) !== saved.prefix) {
+          throw new Error('原生历史前缀已改变，保留恢复标记')
+        }
+        if (sameHistoryLayout(previous, source) && snapshot.identity !== saved.identity) {
+          throw new Error('原生日志已替换，保留恢复标记')
+        }
+        if (!succeeded) {
+          if (!sameHistoryLayout(previous, source)) return
+          if (snapshot.size !== saved.offset && (source.agent !== 'codex' ||
+            !await verifiedQuotaTurn(source, snapshot, saved.offset, historySession(this.native?.get(target)), this.lifetime.signal))) return
+        }
+        // A failed startup that left the complete transcript untouched is safe
+        // to retry. A changed file after failure still needs reconciliation.
+        if (snapshot.size - saved.offset > 32 * 1024 * 1024) throw new Error('原生回合日志过大，保留恢复标记')
+        let offset = saved.offset
+        while (offset < snapshot.size) {
+          const page = await this.reader.page(source, offset, undefined, snapshot)
+          if (page.offset <= offset) throw new Error('原生回合结束后日志尚未完整；保留恢复标记')
+          offset = page.offset
+        }
+        const hash = await this.reader.prefix(snapshot, offset)
+        if ((await this.reader.snapshot(source)).stamp !== snapshot.stamp) throw new Error('续聊期间日志仍在写入')
+        this.database().prepare('UPDATE sources SET source=?,offset=?,identity=?,prefix=?,prefixLength=?,complete=1,dirty=0 WHERE key=?')
+          .run(JSON.stringify(source), offset, snapshot.identity, hash, offset, saved.key)
+      })
+    } finally { this.releaseTurn(target) }
   }
 }

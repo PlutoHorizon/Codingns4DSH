@@ -257,13 +257,23 @@ export class NativeHistoryReader {
   }
   /** Find the current Codex head and follow its explicit byte-bounded history references. */
   async resolve(source: Transcript, signal?: AbortSignal, operation: object = {}): Promise<Transcript> {
-    if (source.agent !== 'codex') return source
+    if (source.agent !== 'codex') {
+      const current = await this.inspect(source.agent, source.file)
+      if (!current || current.key !== source.key || current.cwd !== source.cwd) {
+        throw new Error('Claude Code 历史会话或工作目录已改变，请刷新后核对')
+      }
+      return source
+    }
     if (!existsSync(source.file) && rolloutId(source.file)) {
       source = { ...source, file: await this.checkedCodexPath(source.root, source.file) }
     }
     const indexPath = codexHead(source.root, source.providerSessionId)
     if (!indexPath) {
-      if (source.bases?.length || (await readRolloutHeader(source.file)).history_base) {
+      const header = await readRolloutHeader(source.file)
+      if (header.id !== source.providerSessionId || header.cwd !== (source.originalCwd ?? source.cwd)) {
+        throw new Error('Codex 日志与原会话或工作区不一致')
+      }
+      if (source.bases?.length || header.history_base) {
         throw new Error('Codex 分段历史缺少可核对的当前日志索引')
       }
       return source

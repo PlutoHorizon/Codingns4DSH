@@ -178,9 +178,33 @@ test('source-first import creates in original cwd, retries one target, exposes b
    assert.equal(created.length,1)
    assert.equal(Array.from({length:sessions.get(result.sessionId).seq},(_,i)=>sessions.get(result.sessionId).eventAt(i)).filter(e=>e.type==='plugin:codingns/history-message').length,602)
    service.startSync(source.key);assert.equal((await wait()).imported,0)
+   const bridge = native as any
+   bridge.historyTargetDeleted=async()=>{throw Error('storage unavailable')}
+   assert.equal((await service.discover(agent)).sessions[0]!.targetSessionId,result.sessionId)
+   bridge.historyTargetDeleted=async()=>false
+   assert.equal((await service.importedPage()).sessions.length,1)
+   await service.beforeTurn(result.sessionId)
+   service.close();service=make()
+   sessions.delete(result.sessionId);bindings.delete(result.sessionId)
+   bridge.historyTargetDeleted=async(id:string)=>!sessions.has(id)
+   assert.equal((await service.importedPage()).sessions.length,0)
+   await assert.rejects(service.sync(source.key,undefined),/已删除/)
+   assert.equal(service.status(result.sessionId)?.dirty,1)
+   assert.equal((await service.discover(agent)).sessions[0]!.targetSessionId,undefined)
+   assert.equal(service.status(result.sessionId),null)
+   failAttach=true
+   await assert.rejects(service.sync(source.key,undefined),/attach unavailable/)
+   assert.notEqual(created[1],result.sessionId)
+   service.close();service=make();failAttach=false
+   service.startSync(source.key);assert.equal((await wait()).state,'complete')
+   assert.equal(service.imported().sessions[0]!.targetSessionId,created[1])
+   const restored=sessions.get(created[1]!)
+   assert.equal(Array.from({length:restored.seq},(_,i)=>restored.eventAt(i)).filter(e=>e.type==='plugin:codingns/history-message').length,602)
+   assert.equal((await service.sync(source.key,undefined)).imported,0)
+   assert.equal(created.length,2)
    await rm(cwd,{recursive:true})
    service.startSync(source.key);assert.equal((await wait()).state,'failed');assert.match(service.jobStatus()!.error!,/原始工作目录不存在/)
-   assert.equal(created.length,1)
+   assert.equal(created.length,2)
   }finally{service?.close();await rm(f.root,{recursive:true,force:true})}
  }
 })
@@ -579,4 +603,37 @@ test('segmented history can exceed 256 MiB without raising per-file or total sca
     await truncate(source.file, 257 * 1024 * 1024)
     await assert.rejects(f.reader.snapshot(chain), /单个历史分段/)
   } finally { await rm(f.root, {recursive:true,force:true}) }
+})
+
+test('Codex quota recovery only acknowledges a single verified finished turn', async () => {
+  const { verifiedQuotaTurn } = await import('../data/build/dist/host/cli-adapters/history-recovery.js')
+  const f = await fixture()
+  try {
+    const file = join(f.root, 'sessions', '2026', 'quota.jsonl')
+    const header = JSON.stringify({type:'session_meta',payload:{id:'quota',cwd:'/tmp'}})+'\n'
+    await writeFile(file,header)
+    const source = (await f.reader.discover('codex')).candidates[0]!
+    const now = Date.now()
+    const events = [
+      {type:'turn/start',time:now,data:{turn:1}},
+      {type:'user/message',data:{source:{kind:'user'},content:[{type:'text',text:'test'}]}},
+      {type:'tool/call'},
+      {type:'turn/end',time:now+500,data:{turn:1,reason:{kind:'error',error:{code:'PROVIDER_ERROR',message:"You've hit your usage limit."}}}},
+    ]
+    const session = {seq:events.length,eventAt:(i:number)=>events[i]}
+    const start = {type:'event_msg',payload:{type:'task_started',turn_id:'one'}}
+    const prompt = {type:'response_item',payload:{role:'user',type:'message',content:'test'}}
+    const end = {type:'event_msg',payload:{type:'turn_aborted',turn_id:'one'}}
+    const check = async (rows:unknown[],tail='')=>{
+      await writeFile(file,header+rows.map(r=>JSON.stringify({timestamp:new Date(now).toISOString(),...r as object})+'\n').join('')+tail)
+      return verifiedQuotaTurn(source,await f.reader.snapshot(source),Buffer.byteLength(header),session as never)
+    }
+    assert.equal(await check([start,prompt,end]),true)
+    assert.equal(await check([start,prompt]),false)
+    assert.equal(await check([start,prompt,end],'{'),false)
+    assert.equal(await check([start,prompt,end,start,prompt,end]),false)
+    assert.equal(await check([start,prompt,{...end,payload:{...end.payload,turn_id:'two'}}]),false)
+    assert.equal(await check([start,{...prompt,payload:{...prompt.payload,content:'other'}},end]),false)
+    assert.equal(await check([{...start,timestamp:new Date(now-10000).toISOString()},prompt,end]),false)
+  } finally { await rm(f.root,{recursive:true,force:true}) }
 })

@@ -657,7 +657,7 @@ export function createCliAdaptersFeature(options: {
           }
           case 'management/zcode-directory/get': return zcodeInstallDirectory
           case 'management/zcode-directory/set': return setZcodeInstallDirectory(payload, signal)
-          case 'history/imported': return historyImport.imported(typeof asRecord(payload)?.cursor==='number'?asRecord(payload)!.cursor:0)
+          case 'history/imported': return historyImport.importedPage(typeof asRecord(payload)?.cursor==='number'?asRecord(payload)!.cursor:0)
           case 'history/job': return historyImport.jobStatus()
           case 'history/pause': {
             const id=asRecord(payload)?.id

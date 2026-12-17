@@ -1462,3 +1462,15 @@ test('Session V4 generation 可被识别，未来 generation 不被旧投影器�
   assert.equal(bridge.appendToolCall?.('v5', { callId: 'v5-call', name: 'read', arguments: '{}' }), null)
   assert.equal(futureEvents.length, 2)
 })
+
+test('历史重新导入只接受宿主确认缺失且未归档的会话', async () => {
+  const services: Record<string, unknown> = {
+    sessions: { get: () => undefined, list: () => [] },
+    workspaceRegistry: { archivedSessionIds: ['archived'], list: () => [{ sessionIds: ['attached'] }] },
+  }
+  const bridge = createCodingNsNativeSessionBridge({ get: (key: string) => services[key] } as never)
+  assert.equal(await bridge.historyTargetDeleted!('unknown'), false)
+  services.sessionPersistence = { stat: async (id: string) => id === 'cold' ? {} : undefined }
+  for (const id of ['cold', 'attached', 'archived']) assert.equal(await bridge.historyTargetDeleted!(id), false)
+  assert.equal(await bridge.historyTargetDeleted!('gone'), true)
+})

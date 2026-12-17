@@ -174,6 +174,7 @@ export interface CodingNsNativeSessionBridge {
   /** Version-pinned idle admission for historical lifecycle batches. */
   historyTitle?(sessionId: string): string | undefined
   renameHistoryTitle?(sessionId: string, title: string): void
+  historyTargetDeleted?(id: string): Promise<boolean>
   assertHistoryWritable?(): void
   maintainHistory?<T>(sessionId: string, task: () => Promise<T>): Promise<T>
   /** 当前 Host 是否提供可接收 Session 事件的事件总线。 */
@@ -192,7 +193,7 @@ export interface CodingNsNativeSessionBridge {
   /** 调用 DSH 原生 session/list；无 Controller 时回退到本地 SessionStore。 */
   listRemote(signal?: AbortSignal): Promise<readonly unknown[]>
   /** 创建或采用一个 DSH 原生会话。 */
-  ensure(sessionId: string, cwd?: string): Promise<string | null>
+  ensure(sessionId: string, cwd?: string, allowCreate?: boolean): Promise<string | null>
   ensureHistoryWorkspace?(cwd: string): Promise<void>
   attachHistoryWorkspace?(sessionId: string, cwd: string): Promise<void>
   /** 等待 DSH 原生持久化监听器完成当前会话的检查点。 */
@@ -782,6 +783,14 @@ export function createCodingNsNativeSessionBridge(ctx: Context, dshVersion?: str
       const agent = nativeAgent(ctx,sessionId) as {session?:unknown} | undefined
       if (!titles || !agent?.session) throw new Error('DSH 无法设置历史会话标题')
       titles.rename(agent.session,title)
+    },
+    async historyTargetDeleted(id) {
+      // session/disposed also fires for eviction. Require an authoritative cold lookup.
+      const persistence = ctx.get('sessionPersistence') as { stat?(id: string): Promise<unknown> } | undefined
+      const workspaces = ctx.get('workspaceRegistry') as { list(): {sessionIds: string[]}[]; archivedSessionIds: string[] } | undefined
+      if (!store || !persistence?.stat || !workspaces || store.get(id) !== undefined) return false
+      if (await persistence.stat(id) !== undefined || store.get(id) !== undefined) return false
+      return !workspaces.archivedSessionIds.includes(id) && !workspaces.list().some(w => w.sessionIds.includes(id))
     },
     assertHistoryWritable() { assertHistoryHost(dshVersion) },
     maintainHistory(sessionId, task) { return maintainNativeHistory(nativeAgent(ctx,sessionId),dshVersion,task) },

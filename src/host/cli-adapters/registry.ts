@@ -156,6 +156,20 @@ export class CodingNsCliAdapterRegistry {
   private readonly importingSessions = new Set<string>()
   private historyHooks?: { beforeTurn(sessionId: string): Promise<void>; binding?(sessionId: string): CodingNsCliSessionConfig | undefined; driverFinished?(sessionId: string, succeeded: boolean): void }
   setHistoryHooks(hooks: { beforeTurn(sessionId: string): Promise<void>; binding?(sessionId: string): CodingNsCliSessionConfig | undefined; driverFinished?(sessionId: string, succeeded: boolean): void }): void { this.historyHooks = hooks }
+  /** Called only after the host confirms permanent absence, never on eviction. */
+  async forgetDeletedHistoryTarget(id: string, adapterId: string, providerSessionId: string) {
+    if (this.executingSessions.has(id) || this.segmentedTurns.has(id) || this.importingSessions.has(id)
+      || this.archivingSessions.has(id) || this.autoCompactions.has(id)) throw new Error('原会话仍在使用，暂不能清理绑定')
+    for (const binding of [this.sessions.get(id), this.sessionStore?.get(id)]) {
+      if (binding?.providerSessionId && (binding.providerSessionId !== providerSessionId || binding.adapterId !== adapterId)) {
+        throw new Error('原会话绑定已改变，拒绝清理')
+      }
+    }
+    this.sessions.delete(id)
+    this.lastUsages.delete(id)
+    this.sessionStore?.remove(id)
+    await this.flushSessionBindings()
+  }
   providerHistoryOwner(adapterId: string, providerSessionId: string, except: string): string | undefined {
     return this.sessionStore?.list({ includeArchived: true }).find(row => row.dshSessionId !== except && row.adapterId === adapterId && row.providerSessionId === providerSessionId)?.dshSessionId
       ?? [...this.sessions].find(([id,row]) => id !== except && row.adapterId === adapterId && row.providerSessionId === providerSessionId)?.[0]

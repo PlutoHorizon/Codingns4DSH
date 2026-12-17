@@ -6,7 +6,7 @@ export interface SessionActivationController {
 /** Resume before creation; successful activation must preserve the caller's exact identity. */
 export function createSessionActivator(store: { get(id: string): unknown } | undefined, controllerSource: SessionActivationController | undefined | (() => SessionActivationController | undefined)) {
   const pending = new Map<string, Promise<string | null>>()
-  async function activate(sessionId: string, cwd?: string): Promise<string | null> {
+  async function activate(sessionId: string, cwd: string | undefined, allowCreate: boolean): Promise<string | null> {
     if (store?.get(sessionId) !== undefined) return sessionId
     const controller = typeof controllerSource === 'function' ? controllerSource() : controllerSource
     if (typeof controller?.resolveAgent === 'function') {
@@ -18,16 +18,16 @@ export function createSessionActivator(store: { get(id: string): unknown } | und
         return null
       }
     }
-    if (controller?.create === undefined) return null
+    if (!allowCreate || controller?.create === undefined) return null
     const created = await controller.create({ sessionId, ...(cwd ? { cwd } : {}) })
     if (created.sessionId !== sessionId) throw Object.assign(new Error('DSH allocated a different session; native projection was refused'), { code: 'CODINGNS_SESSION_ID_MISMATCH' })
     return sessionId
   }
-  return (sessionId: string, cwd?: string): Promise<string | null> => {
+  return (sessionId: string, cwd?: string, allowCreate = true): Promise<string | null> => {
     if (sessionId.trim() === '') return Promise.resolve(null)
     let operation = pending.get(sessionId)
     if (operation === undefined) {
-      operation = activate(sessionId, cwd).finally(() => pending.delete(sessionId))
+      operation = activate(sessionId, cwd, allowCreate).finally(() => pending.delete(sessionId))
       pending.set(sessionId, operation)
     }
     return operation

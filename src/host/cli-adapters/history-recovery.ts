@@ -64,6 +64,11 @@ export async function planInterruptedCodexSync(
   signal: AbortSignal,
 ): Promise<{ page: HistoryPage; skipId?: string }> {
   const refuse = () => new Error('上次原生续接中断，现有记录不足以安全核对；已保留导入进度')
+  if (saved.prefixLength === saved.offset && saved.offset > 0 && sameHistoryLayout(previous, source)
+    && snapshot.identity === saved.identity && await verifiedQuotaTurn(source, snapshot, saved.offset, session, signal)
+    && await reader.prefix(snapshot, saved.offset, signal) === saved.prefix) {
+    return { page: { offset: snapshot.size, size: snapshot.size, identity: snapshot.identity, stamp: snapshot.stamp, partial: false, messages: [] } }
+  }
   const failure = interruptedTurn(session)
   if (source.agent !== 'codex' || !failure || saved.bytes !== saved.offset || !saved.offset || previous.file !== source.file) throw refuse()
   const old = await reader.snapshot(previous)
@@ -139,4 +144,76 @@ export async function planInterruptedCodexSync(
   }
   if (!final || matched.size !== known.size || (await reader.snapshot(source)).stamp !== snapshot.stamp) throw refuse()
   return { page: { ...final, messages }, ...(skipId !== undefined ? { skipId } : {}) }
+}
+
+const quotaError = /^(?:you['’]ve hit your usage limit\b|usage_limit_reached\b)/i
+
+// A retry rejected by beforeTurn never reached Codex. Look through only those
+// specific errors, never through an unrelated successful or failed turn.
+function quotaTurn(session: HistorySession) {
+  let end: number | undefined, turn: number | undefined, prompt: string | undefined
+  for (let i = session.seq - 1; i >= 0; i--) {
+    const event = session.eventAt(i)
+    if (!event) continue
+    const data = event.data
+    if (event.type === 'turn/end') {
+      const reason = data?.reason
+      if (end !== undefined || reason?.kind !== 'error' || reason.error?.code !== 'PROVIDER_ERROR') return
+      const message = reason.error.message
+      if (message === '请先完成历史导入/同步，再继续原生会话') continue
+      if (!quotaError.test(message) || !Number.isFinite(event.time)) return
+      end = event.time
+      turn = data.turn
+    } else if (end !== undefined && event.type === 'user/message' && data?.source?.kind === 'user') {
+      if (prompt || !Array.isArray(data.content) || !data.content.every((p: any) => p?.type === 'text' && typeof p.text === 'string')) return
+      prompt = data.content.map((p: {text: string}) => p.text).join('\n\n').trim()
+      if (!prompt) return
+    } else if (end !== undefined && event.type === 'turn/start') {
+      if (!prompt || data?.turn !== turn || typeof event.time !== 'number' || !(event.time <= end)) return
+      return { start: event.time, end, prompt }
+    }
+  }
+}
+
+// A quota failure can follow visible assistant text and tools. Acknowledge only
+// one verified live turn, never project its output a second time.
+export async function verifiedQuotaTurn(
+  source: Transcript, snapshot: HistorySnapshot, offset: number, session: HistorySession, signal?: AbortSignal,
+): Promise<boolean> {
+  if (source.agent !== 'codex' || snapshot.size - offset > 32 * 1024 * 1024) return false
+  const failure = quotaTurn(session)
+  const head = snapshot.spans.at(-1)
+  if (!failure || !head || offset < head.start || offset > snapshot.size) return false
+  if (offset === snapshot.size) return true
+  let id: string | undefined, matched = false, terminal = false
+  let at = offset - head.start
+  while (at < head.size) {
+    const raw = await readLines(head.file, at, undefined, signal)
+    if (raw.partial || raw.offset <= at || raw.stamp !== head.stamp) return false
+    for (const {value, start} of raw.lines) {
+      const time = Date.parse(value.timestamp)
+      if (!(time >= failure.start - 2000 && time <= failure.end + 2000)) return false
+      const p = value.payload
+      if (value.type === 'event_msg') {
+        if (p?.type === 'task_started') {
+          if (id || typeof p.turn_id !== 'string' || !p.turn_id) return false
+          id = p.turn_id
+        }
+        if (p?.turn_id && p.turn_id !== id) return false
+        if (p?.type === 'task_complete' || p?.type === 'turn_aborted' ||
+            (p?.type === 'error' && (quotaError.test(p.message) || p.codex_error_info === 'usage_limit_exceeded'))) {
+          if (!id || !matched || (p.type !== 'error' && p.turn_id !== id)) return false
+          terminal = true
+        }
+      }
+      for (const message of decodeRecord('codex', value, start)) {
+        if (terminal) return false
+        if (message.role !== 'user' || isHistoryContext(message.text)) continue
+        if (!id || matched || message.text.trim() !== failure.prompt) return false
+        matched = true
+      }
+    }
+    at = raw.offset
+  }
+  return matched && terminal
 }

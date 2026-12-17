@@ -96,6 +96,18 @@ createInterface({input:process.stdin}).on('line',line=>{
   reply({thread:{id:fixture.id},model:'provider-default'})
  }else if(msg.method==='turn/start'){
   if(!resumed)process.exit(4)
+  if(JSON.stringify(msg.params.input).includes('Synthetic quota test')){
+   const timestamp=new Date().toISOString(),turn_id='quota-turn'
+   const log=(type,payload)=>appendFileSync(fixture.path,JSON.stringify({timestamp,type,payload})+'\n')
+   log('event_msg',{type:'task_started',turn_id})
+   log('response_item',{type:'message',role:'user',content:[{type:'input_text',text:'Synthetic quota test'}]})
+   log('response_item',{type:'function_call',name:'never_execute',arguments:'{}'})
+   log('event_msg',{type:'task_complete',turn_id})
+   reply({turn:{id:turn_id,status:'inProgress'}})
+   event('item/agentMessage/delta',{threadId:fixture.id,turnId:turn_id,itemId:'partial',delta:'partial answer'})
+   event('turn/completed',{threadId:fixture.id,turn:{id:turn_id,status:'failed',error:{message:"You've hit your usage limit. Try again later."}}})
+   return
+  }
   append()
   reply({turn:{id:'fixture-turn',status:'inProgress'}})
   const data={threadId:fixture.id,turnId:'fixture-turn',itemId:'fixture-answer'}
@@ -187,6 +199,39 @@ try{
    assert.equal((await finishJob(await cli('history/start',{key}))).imported,0)
    if(f.agent==='codex')assert.equal((await cli('session/get',{sessionId:imported.sessionId})).nativeApprovalMode,'manual')
    if(f.agent==='codex'){
+    const sessionId=imported.sessionId
+    const prompt=text=>rpc('session/prompt',{args:{request:{sessionId,requestId:randomUUID(),mode:'queue',content:[{type:'text',text}]}}})
+    for(const text of ['Synthetic quota test','Synthetic retry']){
+     const ledger=new DatabaseSync(join(dir,'state','history-import','index.sqlite'))
+     const previous=ledger.prepare('SELECT offset,prefix,prefixLength FROM sources WHERE key=?').get(key)
+     const start=(await stat(f.path)).size
+     await prompt(text)
+     const deadline=Date.now()+12000
+     do {
+      await new Promise(resolve=>setTimeout(resolve,100))
+      status=await cli('history/status',{sessionId})
+     } while((status.offset===start||status.dirty)&&Date.now()<deadline)
+     assert.ok(status.offset>start&&status.dirty===0,JSON.stringify(status))
+     assert.equal(status.offset,(await stat(f.path)).size)
+     if(text==='Synthetic quota test'){
+      const latest=async()=>(await rpc('session/events',{args:{request:{address:{kind:'session',sessionId},maxMessages:100}}})).records.filter(r=>r.event?.type==='turn/end').at(-1)?.event?.data?.reason?.error?.message
+      assert.match(await latest(),/hit your usage limit/)
+      // Restore the exact dirty cursor left by an older build and simulate a blocked retry.
+      ledger.prepare('UPDATE sources SET offset=?,prefix=?,prefixLength=?,dirty=1 WHERE key=?').run(previous.offset,previous.prefix,previous.prefixLength,key)
+      await prompt('Blocked retry')
+      let error
+      for(let i=0;i<100;i++){
+       await new Promise(resolve=>setTimeout(resolve,100))
+       error=await latest()
+       if(error?.includes('请先完成历史导入'))break
+      }
+      assert.match(error,/请先完成历史导入/)
+     }
+     ledger.close()
+     assert.equal((await finishJob(await cli('history/start',{key}))).imported,0)
+     assert.equal((await cli('history/status',{sessionId})).dirty,0)
+    }
+    console.log('Codex quota failure, retry and duplicate sync passed')
     const child=await rpc('session/fork',{args:{request:{sessionId:imported.sessionId}}})
     const forks=(await readFile(f.path+'.forks','utf8')).trim().split('\n')
     const binding=await cli('session/get',{sessionId:child.sessionId})
