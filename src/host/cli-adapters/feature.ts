@@ -1,4 +1,5 @@
 import { installHistoryPagination } from './history-pagination.js'
+import { installHistoryPreflight } from './history-preflight.js'
 import { isZcodeReplyLanguage } from '../../shared/contracts/cli-adapter.js'
 import { deriveChildNativeApprovalMode, deriveDshPermissionPreset, isNativeApprovalMode, resolveNativeApprovalPermission } from '../../shared/native-approval-modes.js'
 import {
@@ -487,6 +488,14 @@ export function createCliAdaptersFeature(options: {
       const historyImport = new HistoryImportService(nativeSessions, registry)
       registry.setHistoryHooks(historyImport)
       context.resources.add(() => historyImport.close())
+      const attachPreflight = (controller: unknown) => {
+        const dispose = installHistoryPreflight(controller, id => historyImport.preparePrompt(id))
+        if (dispose) context.resources.add(dispose)
+        return dispose
+      }
+      const promptScope = context.services.dshContext?.inject?.(['sessionController'], scoped => attachPreflight(scoped.get('sessionController')))
+      if (promptScope) context.resources.add(() => promptScope.dispose())
+      else if (!context.services.dshContext?.inject) attachPreflight(nativeSessions?.controller)
       if (nativeSessions !== undefined) {
         const disposeNativeEvents = nativeSessions.subscribe({
           onEvent: (session, event) => {

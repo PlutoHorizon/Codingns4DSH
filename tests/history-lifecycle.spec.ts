@@ -130,3 +130,108 @@ test('an unchanged length with rewritten contents cannot clear a dirty cursor',a
   await assert.rejects(b.sync(key,undefined))
   assert.equal(b.status(sessionId)?.dirty,1)
 })
+
+import { checkWriter, installHistoryPreflight, BUSY } from '../data/build/dist/host/cli-adapters/history-preflight.js'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+
+test('prompt admission imports the tail exactly once before forwarding the original request',async t=>{
+  const {a,key,file,sessions}=await setup(t)
+  const {sessionId}=await a.sync(key,undefined)
+  const next=line('new')
+  const old=Number(a.status(sessionId)?.offset)
+  await appendFile(file,next)
+  let count=0
+  const request={sessionId,requestId:'one'}
+  const commands={async prompt(q:typeof request){
+    assert.equal(this,commands)
+    assert.equal(q,request)
+    assert.equal(a.status(sessionId)?.offset,old+Buffer.byteLength(next))
+    return ++count
+  }}
+  const original=commands.prompt
+  const dispose=installHistoryPreflight({commands},id=>a.preparePrompt(id))!
+  assert.equal(installHistoryPreflight({commands},async()=>{}),undefined)
+  assert.equal(await commands.prompt(request),1)
+  const seq=sessions.get(sessionId)!.seq
+  await a.preparePrompt(sessionId)
+  assert.equal(sessions.get(sessionId)!.seq,seq)
+  await a.beforeTurn(sessionId)
+  assert.equal(a.status(sessionId)?.dirty,1)
+  await a.afterTurn(sessionId)
+  assert.equal(a.status(sessionId)?.dirty,0)
+  dispose()
+  assert.equal(commands.prompt,original)
+})
+
+test('tail added between admission and execution is still rejected',async t=>{
+  const {a,key,file}=await setup(t)
+  const {sessionId}=await a.sync(key,undefined)
+  await a.preparePrompt(sessionId)
+  await appendFile(file,line('unexpected'))
+  await assert.rejects(a.beforeTurn(sessionId),/原生历史有变化/)
+  assert.equal(a.status(sessionId)?.dirty,0)
+})
+
+test('incomplete tail never forwards the draft, later completion resumes safely',async t=>{
+  const {a,key,file}=await setup(t)
+  const {sessionId}=await a.sync(key,undefined)
+  const extra=line('tail')
+  await appendFile(file,extra.slice(0,-2))
+  let calls=0
+  const commands={async prompt(_q:unknown){return ++calls}}
+  installHistoryPreflight({commands},id=>a.preparePrompt(id))
+  await assert.rejects(commands.prompt({sessionId,requestId:'test'}))
+  assert.equal(calls,0)
+  await appendFile(file,extra.slice(-2))
+  assert.equal(await commands.prompt({sessionId,requestId:'retry'}),1)
+})
+
+test('a modified prefix is rejected without moving the cursor',async t=>{
+  const {a,key,file,record}=await setup(t)
+  const {sessionId}=await a.sync(key,undefined)
+  const before=a.status(sessionId)
+  await writeFile(file,record('initial').replace('test','xxxx'))
+  await assert.rejects(a.preparePrompt(sessionId))
+  assert.deepEqual(a.status(sessionId),before)
+})
+
+test('Windows detects a writer and accepts the stale file after release',{skip:process.platform!=='win32'},async t=>{
+  const {a,key,file}=await setup(t)
+  const {sessionId}=await a.sync(key,undefined)
+  const root=join(file,'..','..')
+  await mkdir(join(root,'thread-writer-locks'))
+  const lock=join(root,'thread-writer-locks','initial.lock')
+  await writeFile(lock,'')
+  const src={agent:'codex',root,providerSessionId:'initial'} as const
+  await checkWriter(src)
+  const child=spawn('powershell.exe',['-NoProfile','-NonInteractive','-Command',
+    '$f=[IO.File]::Open($env:TEST_LOCK,"Open","ReadWrite","ReadWrite");try{$f.Lock(0,1);[Console]::WriteLine("locked");[Console]::ReadLine()|Out-Null}finally{$f.Dispose()}'],
+    {windowsHide:true,env:{...process.env,TEST_LOCK:lock}})
+  const done=once(child,'exit')
+  try{
+    assert.match(String((await Promise.race([once(child.stdout,'data'),done]))[0]),/locked/)
+    await assert.rejects(checkWriter(src),{message:BUSY})
+    await assert.rejects(a.preparePrompt(sessionId),{message:BUSY})
+    let sent=false
+    const commands={async prompt(_q:unknown){sent=true}}
+    installHistoryPreflight({commands}, id=>a.preparePrompt(id))
+    await assert.rejects(commands.prompt({sessionId,requestId:'blocked'}),{message:BUSY})
+    assert.equal(sent,false)
+    await assert.rejects(a.beforeTurn(sessionId),{message:BUSY})
+    assert.equal(a.status(sessionId)?.dirty,0)
+  }finally{child.stdin.end('\n');await done}
+  await a.preparePrompt(sessionId)
+})
+
+test('non-imported prompts are forwarded unchanged and parallel preflights cannot race',async t=>{
+  const {a,key}=await setup(t)
+  const {sessionId}=await a.sync(key,undefined)
+  const commands={async prompt(q:unknown){return q}}
+  installHistoryPreflight({commands},id=>a.preparePrompt(id))
+  const request={sessionId:'unrelated',requestId:'pass'}
+  assert.equal(await commands.prompt(request),request)
+  const first=a.preparePrompt(sessionId)
+  await assert.rejects(a.preparePrompt(sessionId),/正在同步/)
+  await first
+})

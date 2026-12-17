@@ -14,6 +14,7 @@ import type { CodingNsNativeSessionBridge } from '../native-session-bridge.js'
 import type { CodingNsCliAdapterRegistry } from './registry.js'
 import type { HistoryAgent, HistoryImportResult, HistorySyncJob } from '../../shared/contracts/history-import.js'
 import { planInterruptedCodexSync, verifiedQuotaTurn } from './history-recovery.js'
+import { checkWriter } from './history-preflight.js'
 
 interface Saved { key: string; source: string; target: string | null; offset: number; identity: string; prefix: string; prefixLength: number; complete: number; bytes: number; dirty: number }
 // Before the first commit a failed attempt may have left an empty DSH session
@@ -373,6 +374,46 @@ export class HistoryImportService {
     const source = JSON.parse(saved.source) as Transcript
     return {adapterId:source.agent,providerSessionId:source.providerSessionId,rawStoreRef:source.file}
   }
+  private readonly preparing = new Set<string>()
+  async preparePrompt(target: string) {
+    if (this.disposed || this.liveTargets.has(target) || (!this.db && !existsSync(join(this.root,'index.sqlite')))) return
+    const saved = this.database().prepare('SELECT * FROM sources WHERE target=?').get(target) as unknown as Saved | undefined
+    if (!saved) return
+    const previous = JSON.parse(saved.source) as Transcript
+    if (previous.agent !== 'codex') return
+    if (this.preparing.has(target) || this.syncJob?.state === 'running') throw new Error('正在同步历史')
+    this.preparing.add(target)
+    try {
+      const bound = this.registry.getSession(target)
+      if (bound.adapterId !== previous.agent || bound.providerSessionId !== previous.providerSessionId) throw new Error('导入绑定已改变')
+      await checkWriter(previous)
+      const signal = this.lifetime.signal
+      const source = await this.reader.resolve(previous, signal)
+      const snapshot = await this.reader.snapshot(source)
+      if (saved.dirty || !saved.complete || !sameHistoryLayout(previous, source)
+        || snapshot.size !== saved.offset || snapshot.identity !== saved.identity) {
+        const cursor: HistoryHashCursor = {}
+        const result = await withHistoryFiles(() => runHistoryImport({
+          signal, paused: () => false, progress: () => {},
+          page: async () => {
+            await checkWriter(previous)
+            if (this.saved(saved.key).target !== target) throw new Error('导入目标已改变')
+            return this.sync(saved.key, target, signal, cursor)
+          },
+        }))
+        if (result.state !== 'complete') throw new Error('原生历史仍在写入')
+      }
+      const current = this.saved(saved.key)
+      const after = JSON.parse(current.source) as Transcript
+      const view = await this.reader.snapshot(after)
+      if (current.target !== target || current.dirty || !current.complete || view.identity !== current.identity
+        || view.size !== current.offset || current.prefixLength !== current.offset
+        || await this.reader.prefix(view, current.offset, signal) !== current.prefix
+        || (await this.reader.snapshot(after)).stamp !== view.stamp) throw new Error('原生历史有变化')
+      await checkWriter(after)
+      signal.throwIfAborted()
+    } finally { this.preparing.delete(target) }
+  }
   async beforeTurn(target: string) {
     if (this.disposed) return
     if (!this.db && !existsSync(join(this.root, 'index.sqlite'))) return
@@ -386,11 +427,13 @@ export class HistoryImportService {
       const bound = this.registry.getSession(target), expected = JSON.parse(saved.source) as Transcript
       if (bound.adapterId !== expected.agent || bound.providerSessionId !== expected.providerSessionId) throw new Error('导入会话绑定已改变，拒绝续接')
       if (!saved.complete || saved.dirty) throw new Error('请先完成历史导入/同步，再继续原生会话')
+      await checkWriter(expected)
       const source = await this.reader.resolve(expected)
       const snapshot = await this.reader.snapshot(source)
       if (!sameHistoryLayout(expected, source) || snapshot.size !== saved.offset || snapshot.identity !== saved.identity
         || await this.reader.prefix(snapshot, saved.prefixLength) !== saved.prefix
         || (await this.reader.snapshot(source)).stamp !== snapshot.stamp) throw new Error('原生历史有变化，请先手动同步，再发送消息')
+      await checkWriter(source)
       const claimed = this.database().prepare('UPDATE sources SET dirty=1 WHERE key=? AND target=? AND complete=1 AND dirty=0 AND offset=? AND prefix=? AND identity=?').run(saved.key,target,saved.offset,saved.prefix,saved.identity)
       if (claimed.changes !== 1) throw new Error('原生会话已被其他进程修改，请重新同步')
     } catch (error) { this.releaseTurn(target); throw error }
