@@ -1,4 +1,5 @@
 import { installHistoryPagination } from './history-pagination.js'
+import { isZcodeReplyLanguage } from '../../shared/contracts/cli-adapter.js'
 import { deriveChildNativeApprovalMode, deriveDshPermissionPreset, isNativeApprovalMode, resolveNativeApprovalPermission } from '../../shared/native-approval-modes.js'
 import {
   applyDshPermissionPreset,
@@ -10,6 +11,7 @@ import {
 import { ZcodeSubagentService } from './zcode-subagent-service.js'
 import { readExternalTurn, supportsBackgroundTurns } from './background-turn.js'
 import { installBackgroundTurnDelivery } from './background-turn-delivery.js'
+import { CodingNsExternalTerminalJobRegistry } from './external-terminal-jobs.js'
 import { antigravityContextProjection, zcodeContextProjection } from './provider-context-projection.js'
 import { readAntigravityContextDetails } from './antigravity-session-db.js'
 import { HistoryImportService } from './history-import.js'
@@ -22,10 +24,11 @@ import { GeminiCliDriver } from './gemini-driver.js'
 import { KimiCliDriver } from './kimi-driver.js'
 import { PiAgentDriver } from './pi-driver.js'
 import { CodexAppServerDriver } from './codex-driver.js'
+import { CodexProgressService } from './codex-progress.js'
 import { GrokBuildDriver } from './grok-driver.js'
 import { OpenCodeDriver } from './opencode-driver.js'
 import { MiniMaxCodeDriver } from './mcode-driver.js'
-import { ZcodeAppServerDriver } from './zcode-driver.js'
+import { readZcodeGoalCommand, ZcodeAppServerDriver } from './zcode-driver.js'
 import { resolveZCodeDesktopRuntime, validateZcodeInstallDirectory, ZCODE_INSTALL_DIRECTORY_ERROR } from './desktop-app-runtime.js'
 import type { ZcodeInstallDirectoryResult } from '../../shared/contracts/cli-management.js'
 import { CodeBuddyCliDriver, WorkBuddyCliDriver } from './codebuddy-driver.js'
@@ -33,15 +36,17 @@ import { CursorCliDriver } from './cursor-driver.js'
 import { KiroCliDriver } from './kiro-driver.js'
 import { QoderCliDriver } from './qoder-driver.js'
 import { AntigravityDriver } from './antigravity-driver.js'
+import { AntigravityProgressService } from './antigravity-progress.js'
 import { AntigravitySubscriptionService } from './antigravity-subscription.js'
 import { DoubaoAppDriver } from './doubao-driver.js'
 import { CodingNsCliAdapterRegistry } from './registry.js'
 import { CliManagementService } from './management.js'
 import { CliUpdateCheckService, type CliUpdateCheckOptions } from './update-check.js'
-import { CodingNsCliSessionStore } from './session-store.js'
+import { CodingNsCliSessionStore, createFileCliSessionPersistence, resolveCliSessionsFilePath } from './session-store.js'
 import { CodingNsDshMessageProjector } from './dsh-message-projector.js'
 import { CommandCodeSubscriptionService } from './command-code-subscription.js'
 import { ProviderSubscriptionService } from './provider-subscription.js'
+import { SubscriptionOverviewService } from './subscription-overview.js'
 import { attachMagpieSessionNames, MagpieUsageService, magpieAgentForAdapter, magpieUsageAgentAliases, type MagpieContextRequestOptions, type MagpieSessionNameBinding } from './magpie-usage.js'
 import { readDshProviderSource } from './dsh-config.js'
 import { resolveHostModelCatalogReader } from '../../dsh-capabilities/host/model-catalog-adapter.js'
@@ -89,13 +94,16 @@ import { createSessionTranslationRecovery, SessionTranslationCancelled } from '.
 import { isSessionTranslationInputEnabled } from '../features/session-translation-service.js'
 import { translationFailure } from '../features/session-translation-runtime.js'
 import { createDshCapabilityRegistry } from '../../dsh-capabilities/routes.js'
+import type { ConnectorAdapter } from '../../dsh-capabilities/host/connector-adapter.js'
 import type { SessionModelSelectionAdapter } from '../../dsh-capabilities/host/session-model-selection-adapter.js'
 import type { SessionCompactionAdapter } from '../../dsh-capabilities/host/session-compaction-adapter.js'
 import type { ExternalCompactionPressureAdapter } from '../../dsh-capabilities/host/external-compaction-pressure-adapter.js'
 import { hostBrowserText, resolveHostPushLocale, type HostLocale } from '../browser-text.js'
 import { createRoleSnapshot, formatRoleInstructions, isValidRoleSlug, parseSessionRoleSnapshot } from '../../shared/contracts/agent-role.js'
 import { attachmentFileNotice } from '../../shared/attachment-prompts.js'
-import { getPeerWorkspaceBridge } from '../cli-bridge/peer-workspace-bridge-holder.js'
+import { getPeerWorkspaceBridge, subscribePeerWorkspaceBridge } from '../cli-bridge/peer-workspace-bridge-holder.js'
+import { externalPeerWorkspacePromptReminder } from '../cli-bridge/injections.js'
+import { getAgentRoleBridge, subscribeAgentRoleBridge } from '../cli-bridge/agent-role-bridge-holder.js'
 import { CROSS_HOST_ERROR_CODES, supportsCrossHostAdapter } from '../../shared/contracts/cross-host-agent.js'
 import { sessionPromptScope, type SessionPromptAdapter } from '../../dsh-capabilities/host/session-prompt-adapter.js'
 import { createSessionPromptTranslation } from '../features/session-prompt-translation.js'
@@ -107,7 +115,7 @@ import { antigravityPerformanceProjection } from './antigravity-performance-proj
 import { countSessionTurnSteps } from './session-performance-projection.js'
 import type { SessionPerformanceAdapter } from '../../dsh-capabilities/host/session-performance-adapter.js'
 import { fromCliProviderId, toCliProviderId } from '../../shared/cli-provider-route.js'
-import { extractDelegationTitle, parseDelegationInstruction, parseDelegationInstructionDetails } from '../../shared/delegation-instruction.js'
+import { delegationTaskTitle, extractDelegationTitle, parseDelegationInstruction, parseDelegationInstructionDetails } from '../../shared/delegation-instruction.js'
 import { DshAgentTeamAdapter, type TeamAgent } from '../../dsh-capabilities/host/agent-team-adapter.js'
 import { CodingNsTeamDispatcher } from '../cli-bridge/team-dispatch.js'
 import { createAgentTeamTool } from '../cli-bridge/team-tool.js'
@@ -130,6 +138,8 @@ export function createCliAdaptersFeature(options: {
   magpieDetection?: MagpieInstallDetectionService
   magpieDetectionOptions?: MagpieDetectionServiceOptions
   magpieCommandStore?: MagpieCommandStore
+  /** 独立状态目录；测试可注入临时目录，避免读写默认用户状态目录。 */
+  stateDirectory?: string
 } = {}): FeatureModule<CodingNsHostServices> {
   return {
     descriptor: {
@@ -145,6 +155,7 @@ export function createCliAdaptersFeature(options: {
         { capability: 'session.external-compaction', required: false, fallback: 'degrade' },
         { capability: 'session.external-compaction-pressure', required: false, fallback: 'degrade' },
         { capability: 'session.external-performance', required: false, fallback: 'degrade' },
+        { capability: 'session.external-connectors', required: false, fallback: 'degrade' },
       ],
     },
     async start(context) {
@@ -167,6 +178,10 @@ export function createCliAdaptersFeature(options: {
         })
       }
       let subscriptions: Pick<ProviderSubscriptionService, 'read' | 'reset'> = options.subscriptions ?? buildSubscriptions(context.services.settings?.get())
+      const subscriptionOverview = new SubscriptionOverviewService({
+        readCatalog: () => registry.catalog(),
+        readSubscription: (adapterId, readOptions) => subscriptions.read(adapterId, undefined, undefined, readOptions),
+      })
       const magpieCommandStore = options.magpieCommandStore ?? new FileMagpieCommandStore()
       let savedMagpieCommand: string | null = null
       try { savedMagpieCommand = await magpieCommandStore.read() } catch {
@@ -217,7 +232,8 @@ export function createCliAdaptersFeature(options: {
         magpieVersion = usable ? detection.version : null
         return usable
       }, () => false)
-      scheduleMagpieWebSync(context.services.settings?.get().modules.magpieManagement === true && magpieInstalled)
+      let previousMagpieManagement = context.services.settings?.get().modules.magpieManagement === true
+      scheduleMagpieWebSync(previousMagpieManagement && magpieInstalled)
       context.resources.add(async () => {
         magpieWebDesired = false
         await magpieWeb.stop()
@@ -225,9 +241,23 @@ export function createCliAdaptersFeature(options: {
         await magpieWeb.dispose()
       })
       let subscriptionSettings = JSON.stringify(context.services.settings?.get().subscriptionUsage ?? null)
-      // 注入的 registry 自带 SessionStore；只有自建时才有本地 store 变量。
+      // 注入的 registry 自带 SessionStore；生产环境落盘到独立状态目录的 cli-sessions.json，
+      // 避免海量历史索引撑大 DSH 的 cordis.patch.yml。
+      const filePersistence = options.registry === undefined
+        && (context.services.settings !== undefined || options.stateDirectory !== undefined)
+        ? createFileCliSessionPersistence(resolveCliSessionsFilePath(options.stateDirectory))
+        : undefined
       const sessionStore = options.registry?.sessionRecords
-        ?? new CodingNsCliSessionStore(context.services.settings === undefined ? {} : { settings: context.services.settings })
+        ?? new CodingNsCliSessionStore({
+          ...(context.services.settings === undefined ? {} : { settings: context.services.settings }),
+          ...(filePersistence === undefined ? {} : { persistence: filePersistence }),
+        })
+      if (typeof context.services.events?.on === 'function') {
+        const disposeRemoved = context.services.events.on('api-session/removed', (removedId: unknown) => {
+          if (typeof removedId === 'string' && removedId !== '') sessionStore.remove(removedId)
+        })
+        if (typeof disposeRemoved === 'function') context.resources.add(() => { (disposeRemoved as () => void)() })
+      }
       const nativeSessions = context.services.nativeSessions
       if (context.services.dshContext !== undefined && context.services.dshVersion !== undefined) {
         const performance = createDshCapabilityRegistry(context.services.dshVersion, 'host', context.services.dshContext)
@@ -260,6 +290,11 @@ export function createCliAdaptersFeature(options: {
         new AntigravityDriver({
           magpieCommand: () => magpieCommand,
           onPlanTypeObserved: (planType) => antigravitySubscription.observePlanType(planType),
+          onNativeActivity: (kind) => {
+            if (antigravitySubscription.invalidate({ onlyIfExhausted: kind === 'turn-completed' })) {
+              subscriptionOverview.invalidate()
+            }
+          },
         }),
         new DoubaoAppDriver(),
       ], context.services.settings?.get().agentAdapters, {
@@ -513,11 +548,22 @@ export function createCliAdaptersFeature(options: {
               const role = roles.getCached(session.roleSlug) ?? await roles.get(session.roleSlug)
               if (role === null || role.instructions.trim() === '') return assembly
               if (assembly.sections.some((section) => section.name === 'codingns-role')) return assembly
+              const maxOrder = assembly.sections.reduce<number | undefined>(
+                (max, section) => typeof section.order === 'number' && Number.isFinite(section.order)
+                  ? (max === undefined ? section.order : Math.max(max, section.order))
+                  : max,
+                undefined,
+              )
               return {
                 ...assembly,
                 sections: [
                   ...assembly.sections,
-                  { name: 'codingns-role', text: formatRoleInstructions(role) },
+                  {
+                    name: 'codingns-role',
+                    order: maxOrder === undefined ? 9000 : maxOrder + 10,
+                    interpolate: false,
+                    text: formatRoleInstructions(role),
+                  },
                 ],
               }
             }, { includeSubagents: true }))
@@ -547,8 +593,19 @@ export function createCliAdaptersFeature(options: {
       registerDelegationAgentHooks(context.services.dshContext, registry, context.resources, publishExternalStatus, translation, translationRecovery, promptTranslation, context.services.credentialBroker, delegationLocale, lifetime.signal, readRouteSession, nativeSessions, teamInputs, context.services.agentRoles)
       const interactionTranslation = createInteractionTranslation(translation, sessionId => registry.getSession(sessionId))
       context.resources.add(() => interactionTranslation.dispose())
+      const codexProgress = new CodexProgressService(sessionStore)
+      const antigravityProgress = new AntigravityProgressService(sessionStore)
       const zcodeSubagents = new ZcodeSubagentService(sessionStore)
       context.resources.add(() => zcodeSubagents.dispose())
+      const externalTerminalJobs = new CodingNsExternalTerminalJobRegistry({
+        stopTask: (sessionId, adapterId, taskId) => registry.stopBackgroundTask(sessionId, adapterId, taskId),
+      })
+      context.resources.add(registry.subscribeBackgroundTasks((event) => {
+        if (event.type === 'upsert') externalTerminalJobs.upsertBackgroundTask(event.task)
+        else if (event.type === 'snapshot') externalTerminalJobs.reconcileBackgroundTasks(event.snapshot)
+        else externalTerminalJobs.onAdapterProcessExited(event.sessionId, event.adapterId, event.reason)
+      }))
+      context.resources.add(() => externalTerminalJobs.clear())
       const setZcodeInstallDirectory = async (payload: unknown, signal?: AbortSignal): Promise<ZcodeInstallDirectoryResult> => {
         const settings = context.services.settings
         if (settings === undefined) throw new CodingNsRpcError('CODINGNS_SETTINGS_UNAVAILABLE', 'Host settings are unavailable.')
@@ -573,8 +630,31 @@ export function createCliAdaptersFeature(options: {
         const rpcSignal = asRecord(rpcContext)?.signal
         const signal = isAbortSignal(rpcSignal) ? rpcSignal : undefined
         switch (action) {
+          case 'session/progress': {
+            const sessionId = asRecord(payload)?.sessionId
+            if (typeof sessionId !== 'string' || !sessionId || sessionId.length > 200) return null
+            const binding = sessionStore.get(sessionId)
+            if (binding?.status === 'archived') return null
+            switch (binding?.adapterId) {
+              case 'codex': return codexProgress.readProgress(payload)
+              case 'antigravity': return antigravityProgress.readProgress(payload)
+              case 'zcode': return zcodeSubagents.readProgress(payload)
+              default: return null
+            }
+          }
           case 'subagent/state': return zcodeSubagents.read(payload)
           case 'subagent/agent': return zcodeSubagents.readAgent(payload)
+          case 'terminal-jobs/list': return externalTerminalJobs.list(readSessionId(payload))
+          case 'terminal-jobs/output': {
+            const sessionId = readSessionId(payload)
+            const jobId = readJobId(payload)
+            return await externalTerminalJobs.readOutput(sessionId, jobId)
+          }
+          case 'terminal-jobs/stop': {
+            const sessionId = readSessionId(payload)
+            const jobId = readJobId(payload)
+            return await externalTerminalJobs.stop(sessionId, jobId)
+          }
           case 'management/zcode-directory/get': return zcodeInstallDirectory
           case 'management/zcode-directory/set': return setZcodeInstallDirectory(payload, signal)
           case 'history/imported': return historyImport.imported(typeof asRecord(payload)?.cursor==='number'?asRecord(payload)!.cursor:0)
@@ -614,6 +694,7 @@ export function createCliAdaptersFeature(options: {
           case 'catalog': return registry.catalog().then(catalog => updates.catalog(teamCatalog(catalog)))
           case 'catalog/refresh': return registry.refreshCatalog(asRecord(payload)?.adapterId === undefined ? undefined : readAdapterId(payload)).then((catalog) => {
             subscriptions = buildSubscriptions(context.services.settings?.get())
+            subscriptionOverview.invalidate()
             return asRecord(payload)?.checkUpdates === true
               ? updates.refresh(teamCatalog(catalog), asRecord(payload)?.adapterId)
               : updates.catalog(teamCatalog(catalog))
@@ -622,7 +703,7 @@ export function createCliAdaptersFeature(options: {
             const adapterId = readAdapterId(payload)
             const catalog = adapterId === 'dsh'
               ? readCachedDshModelCatalog()
-              : registry.models(adapterId)
+              : registry.models(adapterId, asRecord(payload)?.stage === 'base' && asRecord(payload)?.refresh === true)
             if (asRecord(payload)?.stage === 'base') {
               const base = await catalog
               return base.fallback === true || magpieAgentForAdapter(adapterId) === null ? base : { ...base, magpiePending: true }
@@ -630,6 +711,13 @@ export function createCliAdaptersFeature(options: {
             return typeof magpieUsage.enrichModelCatalog === 'function'
               ? magpieUsage.enrichModelCatalog(adapterId, catalog, signal ?? lifetime.signal)
               : catalog
+          }
+          case 'roles': {
+            // Agent 下拉按 Agent 所在 Host 列出角色；跨 Host 会话借 cli 命名空间转发到目标 Host。
+            // 只读，且不回传角色指令正文，指令仍由运行 Agent 的 Host 按 roleSlug 自行读取。
+            const locale = asRecord(payload)?.locale
+            const listed = await context.services.agentRoles?.list(typeof locale === 'string' ? locale : undefined)
+            return { roles: (listed?.roles ?? []).map((role) => ({ ...role, instructions: '' })) }
           }
           case 'translation/models': return context.services.sessionTranslation?.catalog() ?? { models: [], default: null, errors: ['翻译模型目录不可用'] }
           case 'translation/pending': return translationRecovery.pending(payload)
@@ -740,12 +828,36 @@ export function createCliAdaptersFeature(options: {
               }
             }
             requestSignal.throwIfAborted()
-            const providerUsage = await subscriptions.read(subscription.adapterId, subscription.providerId, subscription.modelId)
+            const providerUsage = await subscriptions.read(
+              subscription.adapterId,
+              subscription.providerId,
+              subscription.modelId,
+              subscription.refresh ? { refresh: true } : undefined,
+            )
+            if (subscription.refresh) subscriptionOverview.invalidate()
             return { providerUsage, magpie: null }
+          }
+          case 'subscription/overview': {
+            const record = asRecord(payload)
+            if (record?.mode === 'candidates') return subscriptionOverview.listCandidates()
+            const singleAdapterId = typeof record?.adapterId === 'string' ? record.adapterId.trim() : ''
+            if (singleAdapterId !== '') {
+              const adapterName = typeof record?.adapterName === 'string' && record.adapterName.trim() !== ''
+                ? record.adapterName.trim()
+                : undefined
+              return subscriptionOverview.readAdapter(singleAdapterId, {
+                refresh: record?.refresh === true,
+                ...(adapterName === undefined ? {} : { adapterName }),
+              })
+            }
+            return subscriptionOverview.read({ refresh: record?.refresh === true })
           }
           case 'subscription/reset': {
             const subscription = readSubscriptionResetRequest(payload)
-            return subscriptions.reset(subscription.adapterId, subscription.providerId)
+            return subscriptions.reset(subscription.adapterId, subscription.providerId).then((result) => {
+              subscriptionOverview.invalidate()
+              return result
+            })
           }
           // `/委派` 的 Host 边界：先给 Client 一个可读的能力诊断，再落地异步派发。
           case 'delegate/capability': {
@@ -810,8 +922,13 @@ export function createCliAdaptersFeature(options: {
           const request = readMagpieContextRequest(payload)
           const target = await resolveMagpieContextTarget(request.sessionId, sessionStore, nativeSessions, magpieUsage, signal)
           if (target === null || !magpieInstalled) return null
-          try { await magpieWeb.start() } catch { return null }
-          return magpieUsage.readContext(target, signal)
+          try {
+            await magpieWeb.start()
+            return await magpieUsage.readContext(target, signal)
+          } catch {
+            signal.throwIfAborted()
+            throw new CodingNsRpcError('CODINGNS_MAGPIE_CONTEXT_UNAVAILABLE', 'Magpie context is unavailable')
+          }
         }
         if (context.services.settings?.get().modules.magpieManagement !== true) {
           throw new CodingNsRpcError('CODINGNS_MAGPIE_DISABLED', 'Magpie management is disabled')
@@ -865,10 +982,17 @@ export function createCliAdaptersFeature(options: {
       // 外部 CLI 子代理托管：开启时启动本机回环桥接，把外部 CLI 的子代理调用
       // 转投成 DSH 原生可续子会话；关闭或模块停用时收回端口并清空驱动句柄。
       let bridgeServer: SubagentBridgeServer | undefined
+      let connectors: ConnectorAdapter | undefined
       let bridgeSync: Promise<void> = Promise.resolve()
       let subagentBridgeDesired = false
       const syncBridgeServer = async (): Promise<void> => {
-        const enabled = !lifetime.signal.aborted && (subagentBridgeDesired || getCloudComputerBridge() !== undefined)
+        const enabled = !lifetime.signal.aborted && (
+          subagentBridgeDesired
+          || getCloudComputerBridge() !== undefined
+          || getPeerWorkspaceBridge() !== undefined
+          || getAgentRoleBridge() !== undefined
+          || connectors !== undefined
+        )
         if (enabled === (bridgeServer !== undefined)) return
         if (!enabled) {
           const server = bridgeServer
@@ -916,6 +1040,31 @@ export function createCliAdaptersFeature(options: {
         scheduleBridgeSync()
       })
       context.resources.add(unsubscribeCloudComputerBridge)
+      const unsubscribePeerWorkspaceBridge = subscribePeerWorkspaceBridge(() => {
+        scheduleBridgeSync()
+      })
+      context.resources.add(unsubscribePeerWorkspaceBridge)
+      const unsubscribeAgentRoleBridge = subscribeAgentRoleBridge(() => {
+        scheduleBridgeSync()
+      })
+      context.resources.add(unsubscribeAgentRoleBridge)
+      if (dshContext?.inject && context.services.dshVersion) {
+        const scope = dshContext.inject(['agents', 'tools', 'mcpManager'], scoped => {
+          const capability = createDshCapabilityRegistry(context.services.dshVersion!, 'host', scoped)
+            .getProfile(scoped).capabilities.get('session.external-connectors')
+          if (capability?.status !== 'ready') return
+          const adapter = capability.value as ConnectorAdapter
+          connectors = adapter
+          scheduleBridgeSync()
+          scoped.effect(() => () => {
+            if (connectors !== adapter) return
+            connectors = undefined
+            bridgeServer?.runtime.connectors?.clear()
+            scheduleBridgeSync()
+          }, 'CodingNS connector bridge')
+        })
+        context.resources.add(() => scope.dispose())
+      }
       // 初始值必须在任何派发之前落地：桥接开启后第一批并行调用就会读取上限。
       syncSubagentBridgeSettings(context.services.settings?.get().subagentBridge)
       await bridgeSync
@@ -933,25 +1082,32 @@ export function createCliAdaptersFeature(options: {
           registry.applyEnabledSettings(next.agentAdapters)
           virtualProviders?.setProviders(registry.enabledAdapterIds())
           registry.syncPreferences(next.agentAdapterPreferences)
-          sessionStore.sync(next.cliSessions)
+          if (filePersistence === undefined) sessionStore.sync(next.cliSessions)
           translationRecovery.cancelDisabled(next.sessionTranslation)
           const nextSubscriptionSettings = JSON.stringify(next.subscriptionUsage ?? null)
           if (nextSubscriptionSettings !== subscriptionSettings) {
             subscriptionSettings = nextSubscriptionSettings
             subscriptions = buildSubscriptions(next)
+            subscriptionOverview.invalidate()
           }
           syncSubagentBridgeSettings(next.subagentBridge)
           const magpieWanted = next.modules.magpieManagement === true
+          if (magpieWanted === previousMagpieManagement) return
+          previousMagpieManagement = magpieWanted
           // 只在“需要启动”时重新探测；停用时立即回收，退出探测的旧结果不覆盖新状态。
-          void (magpieWanted && !magpieInstalled
+          if (!magpieWanted) {
+            scheduleMagpieWebSync(false)
+            return
+          }
+          void (!magpieInstalled
             ? magpieDetection.detect({}, { force: true }).then(
               detection => MagpieInstallDetectionService.isUsable(detection),
               () => false,
             )
             : Promise.resolve(magpieInstalled)).then((installed) => {
+            if (!previousMagpieManagement) return
             magpieInstalled = installed
-            if (next.modules.magpieManagement !== true) scheduleMagpieWebSync(false)
-            else if (installed) scheduleMagpieWebSync(true)
+            if (installed) scheduleMagpieWebSync(true)
           })
         }))
       }
@@ -992,7 +1148,7 @@ export function createCliAdaptersFeature(options: {
             yield { type: 'finish', reason: { kind: 'stop' } }
             return
           }
-          const turnInput = externalTurn
+          const turnInput: ReturnType<typeof extractTurnInput> = externalTurn
             ? { prompt: '', translationPrompt: '', untranslatedPrompt: '', translatePrompt: false, attachments: [], credentialCarriers: [], messages: [], priorMessages: [], stepContinuation: false }
             : extractTurnInput(messages, context.services.dshContext, teamInputs.take(sessionId, messages))
 
@@ -1043,8 +1199,10 @@ export function createCliAdaptersFeature(options: {
             ? AbortSignal.any([value.signal, lifetime.signal])
             : lifetime.signal
           const translationLanguage = translation?.enabled && isSessionTranslationInputEnabled(translation, config.adapterId) && config.translationEnabled === true ? readInputTargetLanguage(translation) : undefined
+          const zcodeGoal = config.adapterId === 'zcode' && turnInput.commandText !== undefined
+            ? readZcodeGoalCommand(turnInput.commandText) : null
           let translatedPrompt = turnInput.translationPrompt
-          if (turnInput.translatePrompt && turnInput.translationPrompt.trim() !== '' && translationLanguage !== undefined) {
+          if (!zcodeGoal && turnInput.translatePrompt && turnInput.translationPrompt.trim() !== '' && translationLanguage !== undefined) {
             try {
               const delegation = parseDelegationInstructionDetails(turnInput.translationPrompt)
               const result = await translationRecovery.translateInput(sessionId, config.adapterId, delegation?.task ?? turnInput.translationPrompt, requestSignal)
@@ -1093,8 +1251,12 @@ export function createCliAdaptersFeature(options: {
               ...(shouldPrependRolePrompt ? { roleInstructionsDelivered: true } : {}),
             }, { rememberPreference: false })
           }
+          const crossHostPromptReminder = !externalTurn && !turnInput.stepContinuation
+            ? externalPeerWorkspacePromptReminder(sessionId, config.adapterId)
+            : undefined
           const prompt = [
             shouldPrependRolePrompt ? formattedRoleInstructions : '',
+            crossHostPromptReminder ?? '',
             formatCredentialUsageNotice(credentialResolution),
             effectiveUserPrompt,
           ]
@@ -1146,6 +1308,8 @@ export function createCliAdaptersFeature(options: {
             ...(config.effortId ? { effortId: config.effortId } : {}),
             ...(config.serviceTierId ? { serviceTierId: config.serviceTierId } : {}),
             ...(config.translationEnabled === undefined ? {} : { translationEnabled: config.translationEnabled }),
+            ...(config.zcodeReplyLanguage === undefined ? {} : { zcodeReplyLanguage: config.zcodeReplyLanguage }),
+            ...(config.adapterId === 'zcode' ? { zcodeGoal } : {}),
             ...(config.antigravityOrchestrator === undefined ? {} : { antigravityOrchestrator: config.antigravityOrchestrator }),
             ...(config.providerSessionId ? { providerSessionId: config.providerSessionId } : {}),
             ...(config.rawStoreRef ? { rawStoreRef: config.rawStoreRef } : {}),
@@ -1166,6 +1330,9 @@ export function createCliAdaptersFeature(options: {
           const projector = new CodingNsDshMessageProjector({
             adapterId: config.adapterId,
             sessionId,
+            onGoal: (goal, threadId) => {
+              if (config.adapterId === 'codex') codexProgress.observe(threadId, goal)
+            },
             ...(config.modelId === undefined ? {} : { modelId: config.modelId }),
             ...(turnPermission === undefined ? {} : { permission: turnPermission }),
             resolveLivePermission: () => resolveEffectiveSessionPermission(context.services.dshContext, registry, sessionId),
@@ -1196,11 +1363,11 @@ export function createCliAdaptersFeature(options: {
           let suspendedForNextStep = false
           try {
             const humanMessage = messages[findLatestHumanMessage(messages)]
-            const task = parseDelegationInstruction(extractText(humanMessage?.content))?.task
             const original = readInputTranslation(humanMessage?.source)?.original
-            const originalTask = original === undefined ? task : parseDelegationInstruction(original)?.task ?? original
-            const sessionTitle = task === undefined || originalTask === undefined ? undefined : parseCredentialCarriers(originalTask).text
+            const originalTask = delegationTaskTitle(extractText(humanMessage?.content), original)
+            const sessionTitle = originalTask === undefined ? undefined : parseCredentialCarriers(originalTask).text
             for await (const chunk of registry.execute({ ...input, adapterId: config.adapterId }, sessionTitle, checkDelegation)) {
+              if (chunk.type === 'tool-event') externalTerminalJobs.observeToolEvent(sessionId, config.adapterId, chunk)
               if (chunk.type === 'step-boundary') {
                 if (input.signal?.aborted) {
                   discardSuspendedTurn()
@@ -1230,7 +1397,10 @@ export function createCliAdaptersFeature(options: {
             // 挂起续段不是回合结束：这里不能播报 idle，否则每个工具完成都会让会话
             // 状态在「已完成 / 进行中」之间来回闪烁。收尾由最后一段的 finish、
             // 原生 turn/end 与 agent/status idle 补齐。
-            if (!suspendedForNextStep) publishExternalStatus(sessionId, false)
+            if (!suspendedForNextStep) {
+              externalTerminalJobs.onTurnSettled(sessionId)
+              publishExternalStatus(sessionId, false)
+            }
           }
         }
         const dispose = events.on('llm/stream', async function* (options: unknown, next: () => AsyncIterable<unknown>) {
@@ -1264,6 +1434,7 @@ export function createCliAdaptersFeature(options: {
             }
           }
           let releaseDelegation: (() => void) | undefined
+          let releaseConnectors: (() => void) | undefined
           try {
             if (isDelegation) checkDelegation()
             if (hasCarrier) {
@@ -1283,6 +1454,13 @@ export function createCliAdaptersFeature(options: {
                 messages = [...delegation.value.messages]
               }
             }
+            if (adapterId !== 'dsh' && connectors) {
+              try {
+                releaseConnectors = bridgeServer?.runtime.connectors?.bind(connectors, sessionId, adapterId, value?.tools, signal)
+              } catch {
+                console.warn('CodingNS connector discovery failed. Continuing without connectors.')
+              }
+            }
             yield* stream(value, sessionId, messages, next, { storedConfig, adapterId, dshSelection, liveSelection }, isDelegation ? checkDelegation : undefined)
           } catch (error) {
             if (error === delegationTurnEnded) {
@@ -1294,12 +1472,15 @@ export function createCliAdaptersFeature(options: {
             yield* delegationErrorStream(error.message, error.code)
           } finally {
             watcher?.dispose()
+            releaseConnectors?.()
             releaseDelegation?.()
           }
         }, { global: true })
         if (typeof dispose === 'function') context.resources.add(() => { (dispose as () => void)() })
       }
       context.resources.add(async () => {
+        // 独立索引文件直接落盘且不依赖即将停用的 DSH configEditor，先刷盘再停用，避免丢失最后 200ms 的绑定更新。
+        if (filePersistence !== undefined) await sessionStore.flush()
         // DSH 先停用设置上下文再执行异步资源清理时，旧的写队列不能继续调用
         // configEditor，否则会出现 inactive context 并污染退出日志。
         sessionStore.dispose()
@@ -1823,14 +2004,15 @@ function readAdapterId(value: unknown): string {
   return record.adapterId.trim()
 }
 
-function readSubscriptionRequest(value: unknown): { adapterId: string; sessionId?: string; providerId?: string; modelId?: string; includeRoute: boolean } {
+function readSubscriptionRequest(value: unknown): { adapterId: string; sessionId?: string; providerId?: string; modelId?: string; includeRoute: boolean; refresh: boolean } {
   const record = asRecord(value)
-  if (record === null || record.adapterId === undefined) return { adapterId: 'command-code', includeRoute: false }
+  if (record === null || record.adapterId === undefined) return { adapterId: 'command-code', includeRoute: false, refresh: false }
   const adapterId = readAdapterId(value)
   return {
     adapterId,
     ...(typeof record.sessionId === 'string' && record.sessionId.trim() !== '' ? { sessionId: record.sessionId.trim() } : {}),
     includeRoute: record.includeRoute === true,
+    refresh: record.refresh === true,
     ...(typeof record.providerId === 'string' && record.providerId.trim() !== '' ? { providerId: record.providerId.trim() } : {}),
     // Antigravity 用会话模型区分 Gemini 与 Claude/GPT 两个独立配额组。
     ...(typeof record.modelId === 'string' && record.modelId.trim() !== '' ? { modelId: record.modelId.trim() } : {}),
@@ -1850,8 +2032,14 @@ function readSessionId(value: unknown): string {
   return record.sessionId.trim()
 }
 
+function readJobId(value: unknown): string {
+  const record = asRecord(value)
+  if (typeof record?.jobId !== 'string' || record.jobId.trim() === '') throw new Error('jobId 不能为空')
+  return record.jobId.trim()
+}
+
 /** `/委派` 请求：父会话、目标适配器与自包含任务描述。 */
-function readDelegateRequest(value: unknown): { sessionId: string; adapterId: string; prompt: string; modelId?: string; roleSlug?: string } {
+function readDelegateRequest(value: unknown): { sessionId: string; adapterId: string; prompt: string; modelId?: string; roleSlug?: string; assignmentId?: string } {
   const record = asRecord(value)
   const sessionId = readSessionId(value)
   const roleSlug = typeof record?.roleSlug === 'string' && isValidRoleSlug(record.roleSlug.trim()) ? record.roleSlug.trim() : undefined
@@ -1866,6 +2054,7 @@ function readDelegateRequest(value: unknown): { sessionId: string; adapterId: st
     sessionId,
     adapterId,
     prompt,
+    ...(typeof record?.assignmentId === 'string' ? { assignmentId: record.assignmentId.trim() } : {}),
     ...(typeof record?.modelId === 'string' && record.modelId.trim() !== '' ? { modelId: record.modelId.trim() } : {}),
     ...(roleSlug === undefined ? {} : { roleSlug }),
   }
@@ -1893,6 +2082,7 @@ function readSessionConfig(value: unknown): CodingNsCliSessionConfig {
     // Registry 回退成上一次记住的加速档。
     ...(typeof record?.serviceTierId === 'string' && record.serviceTierId.trim() ? { serviceTierId: record.serviceTierId.trim() } : {}),
     ...(typeof record?.translationEnabled === 'boolean' ? { translationEnabled: record.translationEnabled } : {}),
+    ...(adapterId === 'zcode' && isZcodeReplyLanguage(record?.zcodeReplyLanguage) ? { zcodeReplyLanguage: record.zcodeReplyLanguage } : {}),
     ...(antigravityOrchestrator === undefined ? {} : { antigravityOrchestrator }),
     ...(typeof record?.providerId === 'string' && record.providerId.trim() ? { providerId: record.providerId.trim() } : {}),
     ...(typeof record?.providerSessionId === 'string' && record.providerSessionId.trim() ? { providerSessionId: record.providerSessionId.trim() } : {}),
@@ -2120,8 +2310,8 @@ function collectMigrationChain(
   return chain.reverse()
 }
 
-// Cordis can return distinct service proxies for the bridge and inject scopes.
-// Identify the installed method on the underlying service, not the proxy.
+// The native bridge and Cordis injection may expose different proxies for
+// the same service. Track the actual wrapper on the service across proxies.
 const installedForkHooks = new WeakSet<object>()
 
 /**
@@ -2197,6 +2387,7 @@ function installForkAdapterBinding(
           ...(sourceConfig.effortId === undefined ? {} : { effortId: sourceConfig.effortId }),
           ...(sourceConfig.serviceTierId === undefined ? {} : { serviceTierId: sourceConfig.serviceTierId }),
           ...(sourceConfig.translationEnabled === undefined ? {} : { translationEnabled: sourceConfig.translationEnabled }),
+          ...(sourceConfig.zcodeReplyLanguage === undefined ? {} : { zcodeReplyLanguage: sourceConfig.zcodeReplyLanguage }),
           ...(sourceConfig.antigravityOrchestrator === undefined ? {} : { antigravityOrchestrator: sourceConfig.antigravityOrchestrator }),
           ...(forkedBinding === null ? {} : {
             providerSessionId: forkedBinding.providerSessionId,
@@ -2230,7 +2421,7 @@ function installForkAdapterBinding(
   }
   return () => {
     try {
-      // A second disposer or a later plugin may no longer own this method.
+      // A second cleanup must not overwrite a replacement installed by another plugin.
       if (Object.getOwnPropertyDescriptor(controller, 'fork')?.value !== fork) return
       // Cordis 代理上的赋值会落到真实服务实例，`fork` 原本在原型上；没有自有描述符时
       // 删除自有属性才能还原，而不是在实例上再留一个指向原函数的自有属性。
@@ -2837,6 +3028,7 @@ function extractTurnInput(
   acceptedPeerInput: readonly CodingNsCliMessage[] = pendingPeerInput(messages),
 ): {
   readonly prompt: string
+  readonly commandText?: string
   readonly peerInput?: boolean
   readonly attachments: readonly CodingNsCliAttachment[]
   /** 只翻译用户自然语言和引用文本；附件提示保持原文。 */
@@ -2894,10 +3086,12 @@ function extractTurnInput(
         : messages.filter((_candidate, candidateIndex) => !referenceIndexes.includes(candidateIndex))
       const priorMessages = stripCredentialCarriers(stripInputTranslationDisplay(messages.slice(0, index)))
       const translatedInput = readInputTranslation(message.source)
+      const standalone = direct.attachments.length === 0 && referenceText.length === 0
       if (translatedInput !== undefined) {
         const prompt = [translatedInputText(message, translatedInput.translated), ...referenceText].join('\n\n')
       return {
           prompt,
+          ...(standalone ? { commandText: translatedInput.original } : {}),
           translationPrompt: prompt,
           untranslatedPrompt: '',
           attachments: direct.attachments,
@@ -2910,6 +3104,7 @@ function extractTurnInput(
       }
       return {
         prompt: [direct.prompt, ...referenceText].filter(text => text.trim() !== '').join('\n\n').trim(),
+        ...(standalone ? { commandText: direct.prompt } : {}),
         translationPrompt: [direct.translationPrompt, ...referenceText].filter(text => text.trim() !== '').join('\n\n').trim(),
         untranslatedPrompt: direct.untranslatedPrompt,
         attachments: direct.attachments,

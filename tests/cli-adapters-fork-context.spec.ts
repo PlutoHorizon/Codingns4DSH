@@ -357,7 +357,7 @@ test('installForkAdapterBinding eagerly forks provider session on full fork and 
   const dshContext = {
     get: () => undefined,
     inject(keys: string[], apply: (ctx: unknown) => undefined | (() => void)) {
-      const release = keys.includes('sessionController') ? apply({get: () => new Proxy(controller, {})}) : undefined
+      const release = keys.includes('sessionController') ? apply({ get: () => new Proxy(controller, {}) }) : undefined
       return { dispose: () => release?.() }
     },
   }
@@ -404,6 +404,11 @@ test('installForkAdapterBinding eagerly forks provider session on full fork and 
     assert.match(turnInputs[1]!.prompt, /<forked_session_history>/)
     assert.match(turnInputs[1]!.prompt, /Reply 1/)
     assert.match(turnInputs[1]!.prompt, /<current_user_message>\nBranch from turn 1\n<\/current_user_message>/)
+
+    // A second intentional full fork must still reach the provider once.
+    const another = await controller.fork({ sessionId: 'pi-parent' })
+    assert.notEqual(another.sessionId, full.sessionId)
+    assert.equal(forkCalls.length, 2)
   } finally {
     await features.disable('cliAdapters')
     assert.equal(controller.fork, originalFork)
@@ -514,7 +519,8 @@ test('CodexAppServerDriver forks natively via thread/fork RPC', async () => {
 test('ClaudeCodeDriver passes --fork-session only when forkSession is true alongside providerSessionId', async () => {
   const spawnArgs: (readonly string[])[] = []
   const driver = new ClaudeCodeDriver({
-    binaries: ['claude'],
+    // Use native argv. Windows wrapper commands pass one quoted command line to cmd.exe.
+    binaries: ['fake-claude.exe'],
     spawnSync: (() => ({ status: 0, stdout: '2.1.0 (Claude Code)\n', stderr: '' })) as never,
     spawn: ((_command: string, args: readonly string[]) => {
       spawnArgs.push([...args])

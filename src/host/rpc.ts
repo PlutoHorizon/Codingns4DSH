@@ -308,10 +308,12 @@ const CODINGNS_RPC_ENDPOINTS = [
   'credentials/list', 'credentials/save', 'credentials/delete', 'credentials/issue', 'credentials/capability', 'credentials/master-password/status', 'credentials/master-password/set',
   'lanAccessDsh/addresses', 'lanAccessDsh/detect', 'lanAccessDsh/get', 'lanAccessDsh/settings/get', 'lanAccessDsh/settings/set', 'lanAccessDsh/login/get', 'lanAccessDsh/login/set', 'lanAccessDsh/login/session/open', 'lanAccessDsh/login/session/refresh', 'lanAccessDsh/start', 'lanAccessDsh/stop',
   'peerHost/list', 'peerHost/diagnostics', 'peerHost/create', 'peerHost/update', 'peerHost/remove', 'peerHost/enable', 'peerHost/disable', 'peerHost/check', 'peerHost/reconnect', 'peerHost/login', 'peerHost/logout', 'peerHost/status', 'peerHost/request', 'peerHost/wsEndpoint', 'peerHost/aggregate', 'peerHost/workspaceOrder', 'peerHost/credentialStatus', 'peerHost/workspaceCandidates', 'peerHost/setWorkspaceVisibility', 'peerHost/replaceVisibleWorkspaces', 'peerHost/dismissDisconnectedWorkspace', 'peerHost/native', 'peerHost/nativeLocal', 'peerHost/nativeStream', 'peerHost/nativeStreamOpen', 'peerHost/nativeStreamNext', 'peerHost/nativeStreamClose',
-  'peerHost/listCrossHostBindings', 'peerHost/createCrossHostSession', 'peerHost/deleteCrossHostBinding', 'peerHost/agentHosts', 'peerHost/ensureWorkspaceAnchor', 'peerHost/workspaceTool', 'peerHost/registerCrossHostSession', 'peerHost/unregisterCrossHostSession', 'peerHost/toolRelayPull', 'peerHost/toolRelayReply',
-  'cli/catalog', 'cli/catalog/refresh', 'cli/models', 'cli/translation/models', 'cli/skills', 'cli/adapter/set', 'cli/session/get', 'cli/session/set', 'cli/session/list', 'cli/session/adapter-map', 'cli/session/archive', 'cli/session/steer', 'cli/session/follow-up', 'cli/session/interrupt', 'cli/subscription', 'cli/subscription/reset', 'cli/team/status', 'cli/team/mode', 'cli/team/members', 'cli/team/tasks', 'cli/team/task', 'cli/team/spawn', 'cli/team/message', 'cli/team/task/create', 'cli/team/task/update', 'cli/team/wait', 'cli/team/interrupt',
+  'peerHost/listCrossHostBindings', 'peerHost/createCrossHostSession', 'peerHost/createWorkspaceSession', 'peerHost/deleteCrossHostBinding', 'peerHost/agentHosts', 'peerHost/ensureWorkspaceAnchor', 'peerHost/workspaceTool', 'peerHost/registerCrossHostSession', 'peerHost/unregisterCrossHostSession', 'peerHost/toolRelayPull', 'peerHost/toolRelayReply',
+  'cli/catalog', 'cli/catalog/refresh', 'cli/models', 'cli/roles', 'cli/translation/models', 'cli/skills', 'cli/adapter/set', 'cli/session/get', 'cli/session/set', 'cli/session/list', 'cli/session/adapter-map', 'cli/session/archive', 'cli/session/steer', 'cli/session/follow-up', 'cli/session/interrupt', 'cli/subscription', 'cli/subscription/overview', 'cli/subscription/reset', 'cli/team/status', 'cli/team/mode', 'cli/team/members', 'cli/team/tasks', 'cli/team/task', 'cli/team/spawn', 'cli/team/message', 'cli/team/task/create', 'cli/team/task/update', 'cli/team/wait', 'cli/team/interrupt',
+  'cli/session/progress',
   'cli/translation/pending', 'cli/translation/resolve', 'cli/translation/retry-output',
   'cli/session/antigravity-context',
+  'cli/terminal-jobs/list', 'cli/terminal-jobs/output', 'cli/terminal-jobs/stop',
   'cli/management/plan', 'cli/management/start', 'cli/management/status', 'cli/management/cancel',
   'cli/management/zcode-directory/get', 'cli/management/zcode-directory/set',
   'magpie/context', 'magpie/usage/dashboard', 'magpie/usage/dashboard/stream', 'magpie/usage/requests', 'magpie/usage/account/update', 'magpie/usage/reset',
@@ -323,6 +325,8 @@ const CODINGNS_RPC_ENDPOINTS = [
   'cloudComputer/desktop/act', 'cloudComputer/desktop/clipboard', 'cloudComputer/desktop/openApp',
   'cloudComputer/snapshots/list', 'cloudComputer/snapshots/create', 'cloudComputer/snapshots/jump', 'cloudComputer/snapshots/delete',
   'cloudComputer/local/env', 'cloudComputer/local/install', 'cloudComputer/local/installStatus', 'cloudComputer/local/action',
+  'roles/list', 'roles/get', 'roles/save', 'roles/delete', 'roles/avatar/upload', 'roles/avatar/generate', 'roles/instructions/generate',
+  'roles/approval/pending', 'roles/approval/watch', 'roles/approval/resolve',
 ] as const
 
 /**
@@ -483,7 +487,7 @@ function isAllowedSettingsPath(path: readonly string[]): boolean {
     return path.length === 2 && [
       'showAdapterLogo', 'showArchivedSessions', 'showWorkspaceHiding', 'hiddenWorkspaceIds',
       'showSubscriptionUsage', 'showQuickPhrases', 'showSkillQuickReference', 'optimizeSessionTitles', 'rememberConversationRightbarRatio',
-      'enableSessionDeletion', 'quickPhrases', 'quickPhrasesSeeded',
+      'enableSessionDeletion', 'showDesktopRefreshButton', 'quickPhrases', 'quickPhrasesSeeded',
     ].includes(path[1] ?? '')
   }
   if (path[0] === 'mobileAccess') {

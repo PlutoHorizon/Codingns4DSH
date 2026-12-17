@@ -19,7 +19,9 @@ import { normalizeToolStatus, serializeToolValue } from './tool-observation.js'
 import { AntigravityAutoUpdater, antigravityCommandEnvironment, spawnAntigravity } from './antigravity-updater.js'
 import { readAntigravityToolDetail, type AntigravityToolDetailRequest, type AntigravityToolDetail } from './antigravity-tool-detail.js'
 import { readAntigravityRequestSamples, type AntigravityRequestSamples } from './antigravity-session-db.js'
-import { antigravityTurnDelegationMode, subagentBridgeActive } from '../cli-bridge/injections.js'
+import { antigravityTurnDelegationMode, connectorToken, subagentBridgeActive } from '../cli-bridge/injections.js'
+import { CONNECTOR_GUIDANCE } from '../cli-bridge/connector-tools.js'
+import { AntigravityPlanTracker } from './antigravity-plan.js'
 
 const ANTIGRAVITY_MODEL_DISCOVERY_TIMEOUT_MS = 30_000
 
@@ -165,6 +167,8 @@ export interface AntigravityDriverOptions {
   readonly resolveEffort?: () => string | null
   /** Optional hook notified when a native ACP session reports `_meta.antigravity.tier`. */
   readonly onPlanTypeObserved?: (planType: string) => void
+  /** Optional hook notified when native Antigravity auth recovers or a native turn completes. */
+  readonly onNativeActivity?: (kind: 'turn-completed' | 'auth-recovered') => void
 }
 
 export class AntigravityDriver extends StandardStreamDriver implements CodingNsCliDriver {
@@ -186,6 +190,7 @@ export class AntigravityDriver extends StandardStreamDriver implements CodingNsC
   private readonly autoUpdater: Pick<AntigravityAutoUpdater, 'check' | 'dispose'>
   private readonly resolveEffort: () => string | null
   private readonly onPlanTypeObserved: ((planType: string) => void) | undefined
+  private readonly onNativeActivity: ((kind: 'turn-completed' | 'auth-recovered') => void) | undefined
   private readonly acp: AcpCliDriver
   private readonly readToolDetail: (request: AntigravityToolDetailRequest) => AntigravityToolDetail | null
   private readonly readRequestSamples: (providerSessionId: string, afterStepIndex: number | 'latest') => AntigravityRequestSamples | null
@@ -218,6 +223,7 @@ export class AntigravityDriver extends StandardStreamDriver implements CodingNsC
     this.autoUpdater = options.autoUpdater ?? new AntigravityAutoUpdater(this.runSpawn)
     this.resolveEffort = options.resolveEffort ?? (() => resolveAntigravityEffort())
     this.onPlanTypeObserved = options.onPlanTypeObserved
+    this.onNativeActivity = options.onNativeActivity
     this.acp = new AcpCliDriver({
       id: 'antigravity',
       name: 'Antigravity',
@@ -310,6 +316,7 @@ export class AntigravityDriver extends StandardStreamDriver implements CodingNsC
     const canUseMagpieStream = magpie !== null && modelId?.startsWith('magpie/') === true
       && nativeMode === 'full-access' && antigravityPermissionMode(input.permission) === null
     const useAcp = hasImage || (nativeMode !== undefined && !canUseMagpieStream)
+      || (magpie === null && !!connectorToken(input.sessionId))
     const bridgeActive = subagentBridgeActive(input.sessionId)
     if ((!bridgeActive || !useAcp) && antigravityTurnDelegationMode(input.sessionId, input.messages) !== undefined) {
       if (!bridgeActive) {
@@ -345,17 +352,27 @@ export class AntigravityDriver extends StandardStreamDriver implements CodingNsC
         ...(magpie.settings === undefined ? {} : { magpieSettings: magpie.settings }),
         ...(geminiModel === undefined ? {} : { magpieAcpModel: geminiModel }),
       }
+      const plan = new AntigravityPlanTracker()
       if (useAcp) {
-        yield* this.executeAcpTurn(prepared)
+        for await (const event of this.executeAcpTurn(prepared)) {
+          const items = event.type === 'tool-event' ? plan.observe(event) : undefined
+          if (items !== undefined) yield { type: 'plan-update', items }
+          yield event
+        }
         return
       }
       const scope = { id: randomUUID(), settledSteps: new Set<number>(), pendingInputs: new Map<number, CodingNsAgentToolEvent>() }
       this.toolCallScopes.set(prepared, scope)
       try {
         for await (const event of super.executeTurn(prepared)) {
+          const items = event.type === 'tool-event' ? plan.observe(event) : undefined
+          if (items !== undefined) yield { type: 'plan-update', items }
           if (event.type === 'finish') {
             for (const pending of scope.pendingInputs.values()) yield pending
             scope.pendingInputs.clear()
+            if (prepared.magpieRoute !== true && event.reason === 'stop') {
+              this.onNativeActivity?.('turn-completed')
+            }
           }
           yield event
         }
@@ -393,7 +410,9 @@ export class AntigravityDriver extends StandardStreamDriver implements CodingNsC
     const prompt = promptWithAttachmentPaths(input.prompt, attachments.filter((attachment) => attachment.kind !== 'image'), input.translationLanguage)
     const acpInput: AntigravityTurnInput = {
       ...input,
-      prompt,
+      prompt: connectorToken(input.sessionId)
+        ? CONNECTOR_GUIDANCE + ' Use call_mcp_tool with ServerName "codingns" and the corresponding ToolName.\n\n' + prompt
+        : prompt,
       attachments: attachments.filter((attachment) => attachment.kind === 'image'),
       acpAddDirectories: [...new Set(attachments.filter((attachment) => attachment.kind !== 'image').map((attachment) => dirname(attachment.path)))],
     }
@@ -433,12 +452,20 @@ export class AntigravityDriver extends StandardStreamDriver implements CodingNsC
           }
         }
         // finish 之后 DSH 不再接收样本，必须在它之前把本回合剩余的调用结算出去。
-        if (event.type === 'finish') yield* flushPerformance()
+        if (event.type === 'finish') {
+          yield* flushPerformance()
+          if (acpInput.magpieRoute !== true && event.reason === 'stop') {
+            this.onNativeActivity?.('turn-completed')
+          }
+        }
         if (event.type === 'tool-event' && providerSessionId && event.callId && (event.status === 'completed' || event.status === 'failed')) {
           const detail = this.readToolDetail({ providerSessionId, callId: event.callId, toolName: event.toolName })
           if (detail !== null) {
+            const input = event.toolName === 'update_steps' && event.input === undefined
+              ? serializeToolValue(detail.parameters) : undefined
             yield {
               ...event,
+              ...(input === undefined ? {} : { input }),
               ...(detail.output ? { output: detail.output, outputMode: 'snapshot' as const } : {}),
               ...(detail.images ? { outputImages: detail.images } : {}),
               ...(detail.error ? { status: 'failed' as const, error: detail.error } : {}),
@@ -473,6 +500,7 @@ export class AntigravityDriver extends StandardStreamDriver implements CodingNsC
       const reason = error instanceof Error ? error.message : String(error)
       throw new Error(`Antigravity 登录已失效，请在终端运行 agy 重新登录 Google 账号后再试。（${reason}）`, { cause: error })
     }
+    this.onNativeActivity?.('auth-recovered')
     return true
   }
 

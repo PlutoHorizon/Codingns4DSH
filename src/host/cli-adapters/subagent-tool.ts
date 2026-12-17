@@ -2,8 +2,8 @@ import { AGENT_SUBAGENT_DESCRIPTIONS } from './subagent-tool-descriptions.js'
 import type { CodingNsNativeSessionBridge } from '../native-session-bridge.js'
 import { getNativeSubagents } from './native-subagent-holder.js'
 import { enqueueTeamSubagentSelection, EXTERNAL_SUBAGENT_IDS, hasNativeSubagentStart, isExternalSubagentId, looksLikeModelId } from './native-team-subagent.js'
-import { dispatchNativeSubagent, isNativeSubagentSession, nativeSubagentEventCursor, NATIVE_SUBAGENT_TIMEOUT_MS, nativeSubagentFailureNeedsReview, nativeSubagentFailureReviewFields, nativeSubagentParentSessionId, readNativeSubagentLifecycle, reviewNativeSubagentFailure, sendNativeSubagentMessage, sendNativeSubagentParentMessage, trackNativeSubagentFollowup, waitNativeSubagentLifecycle, type NativeParentAgent } from './native-subagent-dispatch.js'
-import { getDelegationAttachmentContext, getDelegationModel, getSingleDelegationTarget, hasDelegationAuthorization, isDelegationTargetAllowed, watchDelegationTurn } from './delegation-authorization.js'
+import { dispatchNativeSubagent, isNativeSubagentSession, nativeSubagentEventCursor, NATIVE_SUBAGENT_TIMEOUT_MS, nativeSubagentFailureNeedsReview, nativeSubagentFailureReviewFields, nativeSubagentParentSessionId, parentSubagentReport, readNativeSubagentLifecycle, reviewNativeSubagentFailure, sendNativeSubagentMessage, sendNativeSubagentParentMessage, trackNativeSubagentFollowup, waitNativeSubagentLifecycle, type NativeParentAgent } from './native-subagent-dispatch.js'
+import { delegationFollowupError, getDelegationAttachmentContext, getDelegationTarget, getSingleDelegationTarget, hasDelegationAuthorization, isDelegationTargetAllowed, watchDelegationTurn } from './delegation-authorization.js'
 import { getAdapterRegistry } from './registry-holder.js'
 
 export function createAgentSubagentTool(options: { readonly nativeSessions?: CodingNsNativeSessionBridge | undefined } = {}): Record<string, unknown> {
@@ -23,6 +23,8 @@ export function createAgentSubagentTool(options: { readonly nativeSessions?: Cod
       message: { type: 'string', description: AGENT_SUBAGENT_DESCRIPTIONS.message.zh },
       timeout_ms: { type: 'number' },
       depends_on: { type: 'array', items: { type: 'string' } },
+      assignment_id: { type: 'string', description: AGENT_SUBAGENT_DESCRIPTIONS.assignmentId.zh },
+      role: { type: 'string', description: AGENT_SUBAGENT_DESCRIPTIONS.role.zh },
     },
       required: [],
       additionalProperties: false,
@@ -40,6 +42,7 @@ export function createAgentSubagentTool(options: { readonly nativeSessions?: Cod
     isConcurrencySafe: () => true,
     async execute(args: Record<string, unknown>, exec: { signal?: AbortSignal; agent?: NativeParentAgent }) {
       const requestedAgent = typeof args.agent === 'string' ? args.agent.trim() : ''
+      const assignmentId = typeof args.assignment_id === 'string' ? args.assignment_id.trim() : undefined
       const prompt = typeof args.prompt === 'string' ? args.prompt.trim() : ''
       const native = getNativeSubagents()
       const parentAgent = exec.agent
@@ -60,7 +63,7 @@ export function createAgentSubagentTool(options: { readonly nativeSessions?: Cod
         if (lifecycle === undefined || lifecycle.parentSessionId !== parentId) {
           return { ok: false, status: 'failed', error: `DELEGATE_CHILD_NOT_FOUND: 找不到父会话下的子会话：${childSessionId}` }
         }
-        const reviewed = reviewNativeSubagentFailure(childSessionId) ?? lifecycle
+        const reviewed = parentSubagentReport(reviewNativeSubagentFailure(childSessionId) ?? lifecycle)
         return { ok: true, ...reviewed, ...nativeSubagentFailureReviewFields(reviewed) }
       }
       if (action === 'wait') {
@@ -68,7 +71,7 @@ export function createAgentSubagentTool(options: { readonly nativeSessions?: Cod
         if (lifecycle === undefined || lifecycle.parentSessionId !== parentId) {
           return { ok: false, status: 'failed', error: `DELEGATE_CHILD_NOT_FOUND: 找不到父会话下的子会话：${childSessionId}` }
         }
-        const reviewed = reviewNativeSubagentFailure(childSessionId) ?? lifecycle
+        const reviewed = parentSubagentReport(reviewNativeSubagentFailure(childSessionId) ?? lifecycle)
         return { ok: reviewed.status === 'completed', ...reviewed, ...nativeSubagentFailureReviewFields(reviewed) }
       }
       if (action === 'send') {
@@ -88,6 +91,8 @@ export function createAgentSubagentTool(options: { readonly nativeSessions?: Cod
         if (lifecycle === undefined || lifecycle.parentSessionId !== parentId) {
           return { ok: false, status: 'failed', error: `DELEGATE_CHILD_NOT_FOUND: 找不到父会话下的子会话：${childSessionId}` }
         }
+        const assignmentError = delegationFollowupError(parentId, childSessionId, assignmentId)
+        if (assignmentError) return { ok: false, status: 'failed', error: assignmentError }
         const reviewed = reviewNativeSubagentFailure(childSessionId) ?? lifecycle
         const cursor = nativeSubagentEventCursor(options.nativeSessions, childSessionId)
         const sent = await sendNativeSubagentMessage(native, { parentAgent, parentId, childSessionId, message, signal: exec.signal })
@@ -102,7 +107,7 @@ export function createAgentSubagentTool(options: { readonly nativeSessions?: Cod
         ? (getAdapterRegistry()?.getDelegatedTargets?.(parentId) ?? [])
         : []
       const authorizedTarget = hasTurnAuthorization
-        ? getSingleDelegationTarget(parentId)
+        ? getSingleDelegationTarget(parentId, assignmentId)
         : sessionDelegatedTargets.length === 1
           ? sessionDelegatedTargets[0]
           : undefined
@@ -123,10 +128,14 @@ export function createAgentSubagentTool(options: { readonly nativeSessions?: Cod
       // 委派 carrier 中的模型是用户在二级选择器里明确选定的事实。父模型可能
       // 自己猜一个 model 参数，不能覆盖该授权；旧 v1 carrier 没有模型时仍沿用
       // 工具参数/适配器默认值，保持向后兼容。
-      const rememberedTarget = sessionDelegatedTargets.find((target) => target.adapterId === adapterId)
-      const authorizedModelId = getDelegationModel(parentId, adapterId)
+      const rememberedTarget = sessionDelegatedTargets.find((target) =>
+        target.adapterId === adapterId && target.roleSlug === authorizedTarget?.roleSlug)
+      const roleSlug = typeof args.role === 'string' && args.role.trim() ? args.role.trim() : authorizedTarget?.roleSlug
+      const target = getDelegationTarget(parentId, adapterId, roleSlug)
       const requestedModelId = typeof args.model === 'string' && args.model.trim() !== '' ? args.model.trim() : undefined
-      const modelId = authorizedModelId ?? requestedModelId ?? modelFromAgent ?? rememberedTarget?.modelId
+      const modelId = target?.modelId ?? requestedModelId ?? modelFromAgent ?? rememberedTarget?.modelId
+      const effortId = target?.effortId
+        ?? (rememberedTarget?.modelId === modelId ? rememberedTarget?.effortId : undefined)
       const dependsOn = Array.isArray(args.depends_on)
         ? args.depends_on.filter((value): value is string => typeof value === 'string' && value.trim() !== '').map((value) => value.trim())
         : []
@@ -150,17 +159,23 @@ export function createAgentSubagentTool(options: { readonly nativeSessions?: Cod
       const turnWatcher = watchDelegationTurn(parentId)
       const result = await dispatchNativeSubagent(native, options.nativeSessions, {
         adapterId,
+        assignmentId,
+        roleSlug,
         prompt,
         parentAgent,
         parentId,
         turnWatcher,
         delegation: getDelegationAttachmentContext(parentId, adapterId),
+        effortId,
         ...(modelId === undefined ? {} : { modelId }),
         ...(cwd === undefined ? {} : { cwd }),
         background: args.run_in_background !== false,
         // dsh-tools 可能在同一轮并发执行多个 agent_subagent；不能再用旧的
         // 直接拒绝式单飞守卫，否则并行调用会随机收到“创建正在进行中”。
-        select: (action) => enqueueTeamSubagentSelection(parentId, adapterId, modelId, action),
+        select: (action) => enqueueTeamSubagentSelection(parentId, adapterId, modelId, action, {
+          ...(effortId ? { effortId } : {}),
+          ...(target?.roleSlug ? { roleSlug: target.roleSlug } : {}),
+        }),
         signal: exec.signal,
       }).finally(turnWatcher.dispose)
       if (result.background) {

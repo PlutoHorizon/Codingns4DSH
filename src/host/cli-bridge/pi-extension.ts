@@ -1,4 +1,6 @@
 import { fileURLToPath } from 'node:url'
+import { CONNECTOR_TOOLS, requestConnector } from './connector-tools.js'
+import { AGENT_ROLE_TOOL_SCHEMAS } from '../../shared/contracts/agent-role.js'
 import { PEER_WORKSPACE_TOOL_SCHEMAS } from '../../shared/contracts/cross-host-agent.js'
 
 /** Minimal TypeBox surface used by Pi's custom-tool API. */
@@ -61,6 +63,8 @@ const BRIDGE_ENV_KEYS = [
   'CODINGNS_SUBAGENT_BRIDGE',
   'CODINGNS_CLOUD_COMPUTER_ENABLED',
   'CODINGNS_PEER_WORKSPACE_ENABLED',
+  'CODINGNS_AGENT_ROLES_ENABLED',
+  'CODINGNS_CONNECTOR_TOKEN',
   'CODINGNS_BRIDGE_URL',
   'CODINGNS_BRIDGE_TOKEN',
   'CODINGNS_DSH_SESSION_ID',
@@ -97,7 +101,9 @@ export function createPiBridgeExtension(
   const subagentChild = environment.CODINGNS_SUBAGENT_CHILD === '1'
   const hasCloudComputer = environment.CODINGNS_CLOUD_COMPUTER_ENABLED === '1'
   const hasPeerWorkspace = environment.CODINGNS_PEER_WORKSPACE_ENABLED === '1'
-  const hasSubagentBridge = environment.CODINGNS_SUBAGENT_BRIDGE === '1' || (!hasCloudComputer && !hasPeerWorkspace)
+  const hasAgentRoles = environment.CODINGNS_AGENT_ROLES_ENABLED === '1'
+  const connector = environment.CODINGNS_CONNECTOR_TOKEN
+  const hasSubagentBridge = environment.CODINGNS_SUBAGENT_BRIDGE === '1' || (!hasCloudComputer && !hasPeerWorkspace && !hasAgentRoles && !connector)
 
   if (typeof pi.registerTool !== 'function') {
     registerPiBridgeMcpServer(pi, environment)
@@ -152,6 +158,16 @@ export function createPiBridgeExtension(
   }
   if (hasPeerWorkspace) {
     registerPiPeerWorkspaceTools(pi, fetcher, baseUrl, teamToken || bridgeToken, sessionId, adapterId)
+  }
+  if (hasAgentRoles) {
+    registerPiAgentRoleTools(pi, fetcher, baseUrl, teamToken || bridgeToken, sessionId, adapterId)
+  }
+  if (connector) {
+    for (const { name, description, inputSchema } of CONNECTOR_TOOLS) {
+      pi.registerTool({ name, description, label: name, exposure: 'direct', parameters: inputSchema,
+        execute: async (_, input, signal) => ({ ...await requestConnector(fetcher, baseUrl, connector, name, input, signal), details: undefined }),
+      })
+    }
   }
 }
 
@@ -215,6 +231,8 @@ function subagentParameters(type: PiTypeBoxApi['Type']): unknown {
     message: type.Optional(type.String()),
     timeout_ms: type.Optional(type.Number()),
     depends_on: type.Optional(type.Array(type.String())),
+    assignment_id: type.Optional(type.String({ description: 'For start and send, copy the assignment ID from the current delegation instructions when provided.' })),
+    role: type.Optional(type.String({ description: 'Assigned CodingNS custom role slug.' })),
   }, { additionalProperties: false })
 }
 
@@ -309,6 +327,8 @@ async function runAgentSubagent(
       : {}),
     ...(typeof rawInput.timeout_ms === 'number' && Number.isFinite(rawInput.timeout_ms) ? { timeoutMs: rawInput.timeout_ms } : {}),
     ...(typeof rawInput.agent === 'string' && rawInput.agent.trim() !== '' ? { agent: rawInput.agent.trim() } : {}),
+    ...(typeof rawInput.assignment_id === 'string' ? { assignmentId: rawInput.assignment_id.trim() } : {}),
+    ...(typeof rawInput.role === 'string' ? { role: rawInput.role.trim() } : {}),
     ...(typeof rawInput.model === 'string' && rawInput.model.trim() !== '' ? { model: rawInput.model.trim() } : {}),
     ...(typeof rawInput.description === 'string' && rawInput.description.trim() !== '' ? { description: rawInput.description.trim() } : {}),
     ...(typeof rawInput.subagent_type === 'string' && rawInput.subagent_type.trim() !== '' ? { subagentType: rawInput.subagent_type.trim() } : {}),
@@ -606,6 +626,57 @@ async function runPeerWorkspaceTool(
     return toolResult(JSON.stringify(payload), false)
   } catch (error) {
     return toolResult(`Unable to connect to the DSH peer workspace bridge: ${error instanceof Error ? error.message : String(error)}`, true)
+  }
+}
+
+function registerPiAgentRoleTools(
+  pi: PiExtensionApi,
+  fetcher: typeof fetch,
+  baseUrl: string,
+  token: string,
+  sessionId: string,
+  adapterId: string,
+): void {
+  for (const schema of AGENT_ROLE_TOOL_SCHEMAS) {
+    pi.registerTool?.({
+      name: schema.name,
+      label: schema.name,
+      description: schema.description,
+      parameters: schema.parameters,
+      exposure: 'direct',
+      execute: async (_toolCallId, input, signal) =>
+        runAgentRoleTool(fetcher, baseUrl, token, sessionId, adapterId, schema.name, input, signal),
+    })
+  }
+}
+
+async function runAgentRoleTool(
+  fetcher: typeof fetch,
+  baseUrl: string,
+  token: string,
+  sessionId: string,
+  adapterId: string,
+  toolName: string,
+  input: Record<string, unknown>,
+  signal: AbortSignal | undefined,
+): Promise<PiBridgeToolResult> {
+  if (baseUrl === '' || token === '' || sessionId === '') {
+    return toolResult('The DSH agent role bridge is unavailable.', true)
+  }
+  try {
+    const response = await fetcher(`${baseUrl}/v1/roles`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId, adapterId, toolName, args: input }),
+      signal: boundedSignal(signal, DISPATCH_TIMEOUT_MS),
+    })
+    const payload = await readJsonRecord(response)
+    if (!response.ok || payload?.ok !== true) {
+      return toolResult(JSON.stringify(payload ?? { ok: false, error: `HTTP ${String(response.status)}` }), true)
+    }
+    return toolResult(JSON.stringify(payload), false)
+  } catch (error) {
+    return toolResult(`Unable to connect to the DSH agent role bridge: ${error instanceof Error ? error.message : String(error)}`, true)
   }
 }
 

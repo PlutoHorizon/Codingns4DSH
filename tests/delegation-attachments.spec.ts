@@ -31,7 +31,7 @@ const text = (value: string) => ({ type: 'text' as const, text: value })
 const completedChild = { snapshotEvents: () => [{ seq: 1, type: 'turn/end', data: { reason: { kind: 'completed' } } }] }
 const nativeModelCatalog = {
   modelCatalog: async () => ({
-    groups: [{ id: 'deepseek', models: [{ id: 'vision-model' }, { id: 'alternate-model' }] }],
+    groups: [{ id: 'deepseek', models: [{ id: 'vision-model', reasoning: { efforts: [{ id: 'high' }] } }, { id: 'alternate-model' }] }],
     default: { provider: 'deepseek', model: 'alternate-model' },
   }),
 }
@@ -211,6 +211,112 @@ test('pre-step preserves producer-admitted attachments and releases delegation a
     await features.disable('cliAdapters')
   }
   assert.equal(context(), undefined)
+})
+
+test('separate assignments reject a second Claude start for Antigravity work before creating a child', async () => {
+  const store = new CodingNsCliSessionStore()
+  const { features, hooks, getAgent, nativeSessions, nativeRecords, tool, registry, inputs } = await startHarness(false, store)
+  const sessionId = 'split-review-implementation'
+  setSubagentBridge(createSubagentBridgeRuntime({ baseUrl: 'http://127.0.0.1', token: 'test' }))
+  const agent = getAgent(sessionId)
+  const deps = { agents: { get: getAgent }, nativeSessions }
+  const review = encodeDelegationCarrier('claude-code', 'Claude Code', 'opus', 'high')
+  const implementation = encodeDelegationCarrier('antigravity', 'Antigravity', 'gemini-4-neon', 'high')
+  const messages = [{ role: 'user', source: { kind: 'user' }, content: [
+    text(`先 ${review} 复核一下spec是否完善；\n然后让 ${implementation} 完成所有开发工作`),
+  ] }]
+  const starts: unknown[] = []
+  const sent: string[] = []
+  setNativeSubagents({
+    namesOf: () => ({ self: 'lead' }), rootOf: () => agent,
+    sendMessage: async (_parent: unknown, id: string) => {
+      sent.push(id)
+      nativeRecords.set(id, { snapshotEvents: () => [
+        ...completedChild.snapshotEvents(), { seq: 2, type: 'user/message', data: { id: 'follow-up' } },
+        { seq: 3, type: 'turn/end', data: { reason: { kind: 'completed' } } },
+      ] })
+      return 'follow-up'
+    },
+    startActivation: async ({ agentOptions, prompt }: { agentOptions: unknown; prompt: unknown }) => {
+      starts.push({ agentOptions, prompt })
+      const childId = `split-child-${starts.length}`
+      nativeRecords.set(childId, completedChild)
+      return { childId, messageId: 'first' }
+    },
+  } as never)
+  try {
+    registry.setSession(sessionId, { adapterId: 'claude-code' })
+    const decision = await hooks.get('agent/pre-step')!({ agent, messages, step: 1 }, async () => ({ kind: 'enter', messages }))
+    const instruction = decision.messages[0].content[0].text
+    assert.match(instruction, /assignment_id="A1" agent="claude-code"/u)
+    assert.match(instruction, /assignment_id="A2" agent="antigravity"/u)
+    await collect(hooks.get('llm/stream')!({ sessionId, messages: decision.messages }, async function* () {
+      assert.fail('the Claude parent must use its registered driver')
+    }))
+    assert.ok(inputs[0]?.prompt.includes(instruction))
+    assert.match(store.get(sessionId)?.title ?? '', /先 @Claude Code .*然后让 @Antigravity 完成所有开发工作/su)
+    const request = { sessionId, runInBackground: true, agent: 'claude-code', model: 'opus' }
+    const first = await dispatchBridgeSubagent({ ...request, assignmentId: 'A1', prompt: 'Review spec' }, deps)
+    assert.equal(first.ok, true, first.error)
+    const wait = { sessionId, action: 'wait' as const, childSessionId: first.childSessionId, prompt: '' }
+    const report = await dispatchBridgeSubagent(wait, deps)
+    assert.equal(report.completed, true)
+    assert.match(report.text, /Still unstarted: assignment_id="A2" agent="antigravity"/u)
+    assert.doesNotMatch(readNativeSubagentLifecycle(first.childSessionId!)?.text ?? '', /Still unstarted/u)
+    const next = { ...request, description: 'S2 implementation', prompt: 'Implement changes' }
+    const reused = await dispatchBridgeSubagent({ ...next, assignmentId: 'A1' }, deps)
+    assert.match(reused.error ?? '', /DELEGATE_ASSIGNMENT_HANDOFF.*A2.*antigravity/u)
+    await assert.rejects(tool.execute({ ...next, assignment_id: 'A1' }, { agent }), /DELEGATE_ASSIGNMENT_HANDOFF/u)
+    for (const assignmentId of [undefined, 'A2', 'A99']) {
+      const wrong = await dispatchBridgeSubagent({ ...next, assignmentId }, deps)
+      assert.match(wrong.error ?? '', /DELEGATE_ASSIGNMENT_MISMATCH.*A2.*antigravity/u)
+    }
+    await assert.rejects(tool.execute({ ...next, assignment_id: 'A2' }, { agent }), /DELEGATE_ASSIGNMENT_MISMATCH/u)
+    const direct = await dispatchDelegateSubagent({ ...next, adapterId: 'claude-code', assignmentId: 'A2' }, deps)
+    assert.match(direct.error ?? '', /DELEGATE_ASSIGNMENT_MISMATCH/u)
+    assert.equal(starts.length, 1)
+    const corrected = await dispatchBridgeSubagent({ ...next, agent: 'antigravity', assignmentId: 'A2' }, deps)
+    assert.equal(corrected.ok, true, corrected.error)
+    assert.doesNotMatch((await dispatchBridgeSubagent(wait, deps)).text, /Still unstarted/u)
+    assert.deepEqual(starts, [
+      { agentOptions: { provider: 'codingns-cli-claude-code', model: 'opus' }, prompt: [text('Review spec')] },
+      { agentOptions: { provider: 'codingns-cli-antigravity', model: 'gemini-4-neon' }, prompt: [text('Implement changes')] },
+    ])
+    const send = { sessionId, action: 'send' as const, assignmentId: 'A2', prompt: 'Continue implementation' }
+    const wrongChild = await dispatchBridgeSubagent({ ...send, childSessionId: first.childSessionId }, deps)
+    assert.match(wrongChild.error ?? '', /DELEGATE_ASSIGNMENT_MISMATCH/u)
+    assert.equal((await dispatchBridgeSubagent({ ...send, childSessionId: corrected.childSessionId }, deps)).ok, true)
+    assert.deepEqual(sent, [corrected.childSessionId])
+    const anotherStep = await dispatchBridgeSubagent({
+      sessionId, runInBackground: true, assignmentId: 'A2', prompt: 'Implement the client',
+    }, deps)
+    assert.equal(anotherStep.ok, true, anotherStep.error)
+    assert.deepEqual(starts[2], {
+      agentOptions: { provider: 'codingns-cli-antigravity', model: 'gemini-4-neon' }, prompt: [text('Implement the client')],
+    })
+    clearDelegationAuthorization(sessionId)
+    const stale = await dispatchBridgeSubagent({ ...next, assignmentId: 'A1' }, deps)
+    assert.match(stale.error ?? '', /DELEGATE_ASSIGNMENT_EXPIRED/u)
+    setDelegationAuthorization(sessionId, [
+      { adapterId: 'codex', roleSlug: 'reviewer', modelId: 'review', assignmentIds: ['A1'] },
+      { adapterId: 'codex', roleSlug: 'developer', modelId: 'dev', assignmentIds: ['A2'] },
+    ])
+    const roleTask = { agent: 'codex', assignment_id: 'A2', prompt: 'Develop' }
+    await assert.rejects(tool.execute({ ...roleTask, role: 'reviewer' }, { agent }), /DELEGATE_ASSIGNMENT_MISMATCH/u)
+    const parallel = await Promise.all([
+      tool.execute({ ...roleTask, role: 'developer' }, { agent }),
+      tool.execute({ ...roleTask, assignment_id: 'A1', role: 'reviewer', prompt: 'Review' }, { agent }),
+    ])
+    assert.ok(parallel.every(result => result.ok))
+    assert.deepEqual(starts.slice(3), [
+      { agentOptions: { provider: 'codingns-cli-codex', model: 'dev' }, prompt: [text('Develop')] },
+      { agentOptions: { provider: 'codingns-cli-codex', model: 'review' }, prompt: [text('Review')] },
+    ])
+  } finally {
+    setSubagentBridge(undefined)
+    setNativeSubagents(undefined)
+    await features.disable('cliAdapters')
+  }
 })
 
 test('both authorized targets can start in parallel and an attachment survives the next step of the same turn', { timeout: 8000 }, async (t) => {
@@ -966,22 +1072,88 @@ test('all delegation entry points prefer the carrier model when forwarding attac
   const sessionId = 'delegate-authorized-model'
   const agent = { id: sessionId }
   const deps = { agents: { get: () => agent }, nativeSessions }
-  const starts: { prompt: readonly unknown[]; model: string }[] = []
+  const starts: { prompt: readonly unknown[]; effort?: string; model: string }[] = []
   setNativeSubagents({ startActivation: async ({ request }: {
-    request: { prompt: readonly unknown[]; agentOptions: { model: string } }
+    request: { prompt: readonly unknown[]; agentOptions: { reasoningEffort: string; model: string } }
   }) => {
-    starts.push({ prompt: request.prompt, model: request.agentOptions.model })
+    starts.push({ prompt: request.prompt, model: request.agentOptions.model, effort: request.agentOptions.reasoningEffort })
     return { childId: `delegate-test-child-model-${starts.length}`, messageId: 'child-message' }
   } } as never)
   try {
-    const carrier = encodeDelegationCarrier('dsh', 'DeepSeek Harness', 'deepseek/vision-model')
+    const carrier = encodeDelegationCarrier('dsh', 'DeepSeek Harness', 'deepseek/vision-model', 'high')
     const messages = [{ role: 'user', source: { kind: 'user' }, content: [text(carrier), image] }]
     await hooks.get('agent/pre-step')!({ agent, messages, step: 1 }, async () => ({ kind: 'enter', messages }))
     assert.equal((await tool.execute({ agent: 'dsh', prompt: 'tool task', model: 'alternate-model' }, { agent })).ok, true)
     assert.equal((await dispatchBridgeSubagent({ sessionId, agent: 'dsh', prompt: 'bridge task', model: 'alternate-model', runInBackground: true }, deps)).ok, true)
     assert.equal((await dispatchDelegateSubagent({ sessionId, adapterId: 'dsh', prompt: 'direct task', modelId: 'alternate-model' }, deps)).ok, true)
-    assert.deepEqual(starts, ['tool task', 'bridge task', 'direct task'].map(task => ({ prompt: [text(task), image], model: 'vision-model' })))
+    assert.deepEqual(starts, ['tool task', 'bridge task', 'direct task'].map(task => ({ prompt: [text(task), image], model: 'vision-model', effort: 'high' })))
   } finally {
+    setNativeSubagents(undefined)
+    await features.disable('cliAdapters')
+  }
+})
+
+test('Codex provider receives the selected model and effort before the child starts', async () => {
+  const { features, hooks, registry, nativeSessions, tool } = await startHarness()
+  let parent = { id: 'delegate-codex-effort' }
+  const deps = { agents: { get: () => parent }, nativeSessions }
+  const tree = { namesOf: () => ({ self: 'lead' }), rootOf: () => parent }
+  type Provider = Parameters<NonNullable<NativeSubagentService['registerProvider']>>[0]
+  const providers = new Map<string, Provider>()
+  const dispose = registerNativeTeamSubagentProviders({
+    ...tree,
+    startActivation: async () => ({ childId: 'test-child' }),
+    registerProvider: provider => { providers.set(provider.name, provider) },
+  })
+  const selections: unknown[] = []
+  const routes: unknown[] = []
+  setNativeSubagents({ ...tree, startActivation: async ({ signal, agentOptions }: { signal: AbortSignal; agentOptions: unknown }) => {
+    routes.push(agentOptions)
+    const childId = `delegate-effort-child-${selections.length}`
+    await providers.get('codingns-external-codex')!.prepareContinuable({ sessionId: childId, parent, signal })
+    const { modelId, effortId } = registry.getSession(childId)
+    selections.push({ modelId, effortId })
+    return { childId, messageId: 'child-message' }
+  } } as never)
+  try {
+    const carrier = encodeDelegationCarrier('codex', 'Codex', 'hl/gpt-6.1-sol', 'max')
+    const messages = [{ role: 'user', source: { kind: 'user' }, content: [text(`review ${carrier}`)] }]
+    await hooks.get('agent/pre-step')!({ agent: parent, messages, step: 1 }, async () => ({ kind: 'enter', messages }))
+    const request = { sessionId: parent.id, agent: 'codex', prompt: 'review', model: 'other', runInBackground: true }
+    assert.equal((await tool.execute({ ...request, prompt: 'tool review' }, { agent: parent })).ok, true)
+    const bridge = await dispatchBridgeSubagent(request, deps)
+    assert.equal(bridge.ok, true, JSON.stringify(bridge))
+    assert.equal((await dispatchDelegateSubagent({ sessionId: parent.id, adapterId: 'codex', prompt: 'direct review' }, deps)).ok, true)
+    clearDelegationAuthorization(parent.id)
+    assert.equal((await dispatchBridgeSubagent({ ...request, prompt: 'another model' }, deps)).ok, true)
+    const selected = { modelId: 'hl/gpt-6.1-sol', effortId: 'max' }
+    assert.deepEqual(selections, [selected, selected, selected, { modelId: 'other', effortId: undefined }])
+    assert.equal(providers.get('codingns-external-codex')?.capabilities.agentOptions, true)
+    assert.deepEqual(routes, [selected.modelId, selected.modelId, selected.modelId, 'other'].map(model => ({
+      provider: 'codingns-cli-codex', model,
+    })))
+    const reviewer = { modelId: 'review-model', effortId: 'low' }
+    const role = { adapterId: 'codex', roleSlug: 'reviewer', ...reviewer }
+    const plain = { adapterId: 'codex', ...selected }
+    const roleDeps = { ...deps, agentRoles: { getCached: () => ({
+      ...role, slug: role.roleSlug, name: 'Reviewer', instructions: '', modelId: 'edited-after-submit', effortId: 'medium',
+    }) } as never }
+    for (const [index, targets] of [[plain, role], [role, plain]].entries()) {
+      parent = { id: `mixed-effort-${index}` }
+      const mixed = { ...request, sessionId: parent.id }
+      const release = setDelegationAuthorization(parent.id, targets)
+      try {
+        registry.recordDelegatedTargets(parent.id, targets)
+        assert.deepEqual(registry.getDelegatedTargets(parent.id), targets)
+        const result = await dispatchBridgeSubagent({ ...mixed, role: 'reviewer', prompt: 'bridge review as role' }, roleDeps)
+        assert.equal(result.ok, true, JSON.stringify(result))
+        assert.equal((await dispatchDelegateSubagent({ sessionId: parent.id, adapterId: 'codex', roleSlug: 'reviewer', prompt: 'review as role' }, roleDeps)).ok, true)
+        assert.equal((await dispatchBridgeSubagent(mixed, roleDeps)).ok, true)
+        assert.deepEqual(selections.slice(-3), [reviewer, reviewer, selected])
+      } finally { release() }
+    }
+  } finally {
+    dispose()
     setNativeSubagents(undefined)
     await features.disable('cliAdapters')
   }

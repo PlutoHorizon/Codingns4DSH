@@ -21,6 +21,7 @@ import type {
   CodingNsCliDetection,
   CodingNsDelegatedTarget,
 } from '../../shared/contracts/cli-adapter.js'
+import { hasConcreteModels, supportsModelRetry } from '../../shared/contracts/cli-adapter.js'
 import { invalidateCommandEnvironment, withCommandSignal } from './process-utils.js'
 import { isRecord } from './rpc-driver-utils.js'
 import { failedDetection } from './binary-detection.js'
@@ -35,11 +36,11 @@ import type {
   CodingNsCliSessionProbeInput,
   CodingNsCliSessionProbeResult,
 } from './driver.js'
-import { CodingNsCliSessionStore } from './session-store.js'
+import { CodingNsCliSessionStore, normalizeDelegatedTargets } from './session-store.js'
 import { readLegacyImportedAdapterPreferences } from './legacy-session-settings.js'
 import { knownAntigravityContextWindow, knownClaudeContextWindow, knownCodexContextWindow, knownCommandCodeContextWindow, knownOpenCodeContextWindow } from './model-catalog.js'
 import { toCliProviderId } from '../../shared/cli-provider-route.js'
-import { parseDelegationInstruction } from '../../shared/delegation-instruction.js'
+import { delegationTaskTitle } from '../../shared/delegation-instruction.js'
 import type { CodingNsNativeSessionBridge } from '../native-session-bridge.js'
 import type { CodingNsSettings, CodingNsCliAdapterPreference } from '../../shared/contracts/config.js'
 import type { DshHostSettingsScope } from '../../dsh-capabilities/host/config-forms-adapter.js'
@@ -104,6 +105,18 @@ export class CodingNsCliAdapterRegistry {
       return dispose ? [dispose] : []
     })
     return () => { for (const dispose of disposers) dispose() }
+  }
+  subscribeBackgroundTasks(listener: (event: import('./driver.js').CodingNsExternalBackgroundTaskEvent) => void): () => void {
+    const disposers = [...this.drivers.values()].flatMap(driver => {
+      const dispose = driver.subscribeBackgroundTasks?.(listener)
+      return dispose ? [dispose] : []
+    })
+    return () => { for (const dispose of disposers) dispose() }
+  }
+  async stopBackgroundTask(sessionId: string, adapterId: string, taskId: string): Promise<boolean> {
+    const driver = this.drivers.get(adapterId)
+    if (driver?.stopBackgroundTask === undefined) return false
+    return Boolean(await driver.stopBackgroundTask(sessionId, taskId))
   }
 
   private readonly drivers = new Map<CodingNsCliAdapterId, CodingNsCliDriver>()
@@ -348,11 +361,11 @@ export class CodingNsCliAdapterRegistry {
     return () => { this.maintenanceAdapters.delete(adapterId) }
   }
 
-  async models(adapterId: CodingNsCliAdapterId): Promise<CodingNsCliModelCatalog> {
+  async models(adapterId: CodingNsCliAdapterId, refresh = false): Promise<CodingNsCliModelCatalog> {
     const driver = this.requireEnabledDriver(adapterId)
     // Provider 配置（供应商、登录方式、默认档位）变化时必须先作废目录，否则
     // 账号级判定会跟着 10 分钟 TTL 一起被沿用，界面上的档位开关等控件长期缺失。
-    if (this.invalidateOnCatalogFingerprintChange(adapterId, driver)) {
+    if (this.invalidateOnCatalogFingerprintChange(adapterId, driver) || (refresh && supportsModelRetry(adapterId))) {
       return this.refreshModels(driver)
     }
     const cached = this.modelCache.get(adapterId)
@@ -490,6 +503,7 @@ export class CodingNsCliAdapterRegistry {
     const providerSessionId = config.providerSessionId?.trim()
     const providerIdentityChanged = providerSessionId !== undefined
       && providerSessionId !== previous?.providerSessionId
+    const zcodeReplyLanguage = config.zcodeReplyLanguage ?? (sameAdapter ? previous?.zcodeReplyLanguage : undefined)
     const antigravityOrchestrator = config.antigravityOrchestrator ?? (sameAdapter ? previous?.antigravityOrchestrator : undefined)
     const normalized = {
       adapterId: config.adapterId,
@@ -529,6 +543,9 @@ export class CodingNsCliAdapterRegistry {
         : sameAdapter && previous?.providerId
           ? { providerId: previous.providerId }
           : {}),
+      ...(config.adapterId === 'zcode' && zcodeReplyLanguage !== undefined
+        ? { zcodeReplyLanguage }
+        : {}),
       ...(config.adapterId === 'antigravity' && antigravityOrchestrator !== undefined ? { antigravityOrchestrator } : {}),
       ...(providerSessionId ? { providerSessionId } : sameAdapter && previous?.providerSessionId ? { providerSessionId: previous.providerSessionId } : {}),
       ...(config.rawStoreRef?.trim()
@@ -626,7 +643,7 @@ export class CodingNsCliAdapterRegistry {
   }
 
   private findRememberedPreference(adapterId: CodingNsCliAdapterId): CodingNsCliAdapterPreference | undefined {
-    const records = this.sessionStore?.list({ includeArchived: true, adapterId }).filter(record => record.teamId === undefined && record.parentSessionId === undefined && record.origin !== 'subagent') ?? []
+    const records = this.sessionStore?.list({ includeArchived: true, adapterId }).filter(record => record.teamId === undefined && record.parentSessionId === undefined && record.origin !== 'subagent' && record.roleSlug === undefined) ?? []
     for (const record of records) {
       if (record.modelId !== undefined || record.effortId !== undefined || record.serviceTierId !== undefined || record.translationEnabled !== undefined || record.nativeApprovalMode !== undefined) {
         const preference = {
@@ -686,20 +703,9 @@ export class CodingNsCliAdapterRegistry {
   recordDelegatedTargets(sessionId: string, targets: readonly CodingNsDelegatedTarget[]): void {
     const id = sessionId.trim()
     if (id === '' || targets.length === 0) return
-    const merged = new Map<string, string | undefined>()
-    for (const existing of this.delegatedTargets.get(id) ?? this.sessionStore?.get(id)?.delegatedTargets ?? []) {
-      const adapterId = existing.adapterId.trim()
-      if (adapterId !== '') merged.set(adapterId, existing.modelId?.trim() || undefined)
-    }
-    for (const target of targets) {
-      const adapterId = target.adapterId.trim()
-      if (adapterId === '') continue
-      merged.set(adapterId, target.modelId?.trim() || undefined)
-    }
-    if (merged.size === 0) return
-    const next: readonly CodingNsDelegatedTarget[] = [...merged.entries()].map(([adapterId, modelId]) => (
-      modelId === undefined ? { adapterId } : { adapterId, modelId }
-    ))
+    const previous = this.delegatedTargets.get(id) ?? this.sessionStore?.get(id)?.delegatedTargets ?? []
+    const next = normalizeDelegatedTargets([...previous, ...targets])
+    if (next.length === 0) return
     this.delegatedTargets.set(id, next)
     const current = this.sessions.get(id)
     if (current !== undefined) this.sessions.set(id, { ...current, delegatedTargets: next })
@@ -711,28 +717,16 @@ export class CodingNsCliAdapterRegistry {
   getDelegatedTargets(sessionId: string): readonly CodingNsDelegatedTarget[] {
     const id = sessionId.trim()
     if (id === '') return []
-    const byAdapter = new Map<string, string | undefined>()
-    const addTarget = (adapterId: string, modelId?: string, overwrite = true): void => {
-      const normalized = adapterId.trim()
-      if (normalized === '') return
-      if (!overwrite && byAdapter.has(normalized)) return
-      const normalizedModel = modelId?.trim() || undefined
-      byAdapter.set(normalized, normalizedModel)
-    }
-    for (const target of this.sessionStore?.get(id)?.delegatedTargets ?? []) {
-      addTarget(target.adapterId, target.modelId, true)
-    }
-    for (const target of this.delegatedTargets.get(id) ?? []) {
-      addTarget(target.adapterId, target.modelId, true)
-    }
+    const targets = [...(this.delegatedTargets.get(id) ?? this.sessionStore?.get(id)?.delegatedTargets ?? [])]
+    const adapters = new Set(targets.map(target => target.adapterId))
     for (const record of this.sessionStore?.list({ includeArchived: true }) ?? []) {
-      if (record.origin === 'subagent' && record.parentSessionId === id) {
-        addTarget(record.adapterId, record.modelId, false)
+      if (record.origin === 'subagent' && record.parentSessionId === id && !adapters.has(record.adapterId)) {
+        const { adapterId, modelId } = record
+        adapters.add(adapterId)
+        targets.push(modelId ? { adapterId, modelId } : { adapterId })
       }
     }
-    return [...byAdapter.entries()].map(([adapterId, modelId]) => (
-      modelId === undefined ? { adapterId } : { adapterId, modelId }
-    ))
+    return targets
   }
 
   /** 读取宿主原生 Session；身份判断必须优先使用其 header。 */
@@ -774,6 +768,7 @@ export class CodingNsCliAdapterRegistry {
         ...(stored.effortId === undefined ? {} : { effortId: stored.effortId }),
         ...(stored.serviceTierId === undefined ? {} : { serviceTierId: stored.serviceTierId }),
         ...(stored.translationEnabled === undefined ? {} : { translationEnabled: stored.translationEnabled }),
+        ...(stored.zcodeReplyLanguage === undefined ? {} : { zcodeReplyLanguage: stored.zcodeReplyLanguage }),
         ...(stored.antigravityOrchestrator === undefined ? {} : { antigravityOrchestrator: stored.antigravityOrchestrator }),
         ...(stored.providerId === undefined ? {} : { providerId: stored.providerId }),
         ...(stored.providerSessionId === undefined ? {} : { providerSessionId: stored.providerSessionId }),
@@ -968,7 +963,10 @@ export class CodingNsCliAdapterRegistry {
     }
     // 除了 Client 的 session/set，Host 内部和未来的调用方也可能直接执行一轮。
     // 最近使用应由真实执行参数更新，不能依赖某个 UI 一定先发 RPC。
-    if (current.teamId === undefined && input.externalTurnId === undefined) this.rememberPreference(input.adapterId, input)
+    // A role's preset belongs to this session, even when the driver sends the model on every turn.
+    if (current.teamId === undefined && current.roleSlug === undefined && input.externalTurnId === undefined) {
+      this.rememberPreference(input.adapterId, input)
+    }
     // 手动 next() 不会自动转发外层的 return()；本轮持有的迭代器必须在 finally 关闭。
     // 只有显式交给 segmentedTurns 的流才能跨 DSH step 保留。
     let iterator: AsyncIterator<CodingNsAgentEvent> | undefined
@@ -1082,7 +1080,7 @@ export class CodingNsCliAdapterRegistry {
         ...(input.cwd ? { cwd: input.cwd } : {}),
         status: 'active',
         ...(resumingSegmentedTurn || restartForSteer || input.externalTurnId !== undefined ? {} : {
-          title: sessionTitle ?? parseDelegationInstruction(input.prompt)?.task ?? input.prompt,
+          title: sessionTitle ?? delegationTaskTitle(input.prompt) ?? input.prompt,
         }),
       })
       // Agent Loop 通常已经创建了同名 DSH 原生会话；直接调用 Registry 时才按需补建。
@@ -1799,6 +1797,8 @@ export class CodingNsCliAdapterRegistry {
         if (modelGeneration !== (this.modelGenerations.get(adapterId) ?? 0)) return this.models(adapterId)
 
         this.modelFailures.delete(adapterId)
+        // 向刷新发起者报告探测失败，保留上一次成功的缓存供普通读取使用。
+        if (supportsModelRetry(adapterId) && (catalog.fallback || !hasConcreteModels(catalog))) return { ...catalog, fallback: true }
         const hasModels = catalogHasModels(catalog)
         const keepPrevious = !hasModels && previous !== undefined && catalogHasModels(previous.value)
         const value = keepPrevious ? previous.value : catalog
@@ -1815,6 +1815,8 @@ export class CodingNsCliAdapterRegistry {
           throw error
         }
         if (modelGeneration !== (this.modelGenerations.get(adapterId) ?? 0)) return this.models(adapterId)
+        // 冷启动或网络异常可以恢复，不能让后续重试一直命中同一个错误。
+        if (supportsModelRetry(adapterId)) throw error
         if (probeFingerprint !== undefined) this.catalogFingerprints.set(adapterId, probeFingerprint)
         if (previous !== undefined) {
           this.modelCache.set(adapterId, { value: previous.value })
@@ -1870,25 +1872,26 @@ export class CodingNsCliAdapterRegistry {
     const probeKey = providerProbeKey(record)
     const running = this.probes.get(probeKey)
     if (running !== undefined) return running
-    const probe = this.runProviderProbe(record, driver).finally(() => {
+    const probe = this.runProviderProbe(record, driver, force).finally(() => {
       if (this.probes.get(probeKey) === probe) this.probes.delete(probeKey)
     })
     this.probes.set(probeKey, probe)
     return probe
   }
 
-  private async runProviderProbe(record: CodingNsCliSessionRecord, driver: CodingNsCliDriver): Promise<void> {
+  private async runProviderProbe(record: CodingNsCliSessionRecord, driver: CodingNsCliDriver, force: boolean): Promise<void> {
     const input: CodingNsCliSessionProbeInput = {
       ...(record.providerSessionId ? { providerSessionId: record.providerSessionId } : {}),
       ...(record.rawStoreRef ? { rawStoreRef: record.rawStoreRef } : {}),
       ...(record.cwd ? { cwd: record.cwd } : {}),
+      ...(force ? { bypassDirectoryCache: true } : {}),
     }
     let result
     try {
       result = await this.probeWithTimeout(driver, input)
       if (result.state === 'missing') {
         await delay(this.missingConfirmationDelayMs)
-        result = await this.probeWithTimeout(driver, input)
+        result = await this.probeWithTimeout(driver, { ...input, bypassDirectoryCache: true })
       }
     } catch (error) {
       result = {
@@ -2138,6 +2141,7 @@ function mergeStoredSessionFields(
     ...(config.effortId === undefined && stored.effortId !== undefined ? { effortId: stored.effortId } : {}),
     ...(config.serviceTierId === undefined && stored.serviceTierId !== undefined ? { serviceTierId: stored.serviceTierId } : {}),
     ...(config.translationEnabled === undefined && stored.translationEnabled !== undefined ? { translationEnabled: stored.translationEnabled } : {}),
+    ...(config.zcodeReplyLanguage === undefined && stored.zcodeReplyLanguage !== undefined ? { zcodeReplyLanguage: stored.zcodeReplyLanguage } : {}),
     ...(config.antigravityOrchestrator === undefined && stored.antigravityOrchestrator !== undefined ? { antigravityOrchestrator: stored.antigravityOrchestrator } : {}),
     ...(config.delegatedTargets === undefined && stored.delegatedTargets !== undefined && stored.delegatedTargets.length > 0 ? { delegatedTargets: stored.delegatedTargets } : {}),
   }

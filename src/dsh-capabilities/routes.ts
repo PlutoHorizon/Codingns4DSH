@@ -6,6 +6,11 @@ import { createTerminalSharingBridge, supportsTerminalSharing } from './client/t
 import { createInteractionPresentationBridge, supportsInteractionPresentation } from './client/interaction-presentation-adapter.js'
 import { supportsFactoryMessagePresentation, createFactoryMessagePresentation } from './client/message-presentation-adapter.js'
 import { createUserTextBridge, supportsUserText } from './client/user-text-adapter.js'
+import {
+  createSessionPanelActivitiesAdapter,
+  supportsLegacySessionActivities,
+  supportsSessionPanelActivities,
+} from './client/session-panel-activities-adapter.js'
 import { createSessionModelSelectionAdapter, supportsSessionModelSelection } from './host/session-model-selection-adapter.js'
 import { createSessionCompactionAdapter, supportsSessionCompaction } from './host/session-compaction-adapter.js'
 import { createExternalCompactionPressureAdapter, supportsExternalCompactionPressure } from './host/external-compaction-pressure-adapter.js'
@@ -14,6 +19,7 @@ import { createWorkspacePendingQuestionsAdapter, supportsWorkspacePendingQuestio
 import { createWorkspaceApprovalAdapter, supportsWorkspaceApproval } from './host/workspace-approval-adapter.js'
 import { createSessionPromptAdapter, supportsSessionPromptAssembly } from './host/session-prompt-adapter.js'
 import { createSessionPerformanceAdapter, supportsSessionPerformance } from './host/session-performance-adapter.js'
+import { createConnectorAdapter } from './host/connector-adapter.js'
 import { createSessionPerformancePresentation, supportsSessionPerformancePresentation } from './client/session-performance-adapter.js'
 import type { PresentationSlots } from './client/slot-presentation-mirror.js'
 import { createAgentTeamAdapter, supportsExternalAgentTeam, supportsNativeAgentTeam } from './host/agent-team-adapter.js'
@@ -69,7 +75,7 @@ export function createDshCapabilityRegistry(
       create: createBrowserEntryUrl })
     add({ id: 'session-external-compaction-021', capability: 'session.external-compaction', supportedDsh: '>=0.2.1-rc.5', runtime, priority: 10, status: 'supported', introducedIn: '0.2.1-rc.5',
       detect: supportsSessionCompaction, create: createSessionCompactionAdapter })
-    add({ id: 'session-external-compaction-pressure-basic', capability: 'session.external-compaction-pressure', supportedDsh: '>=0.2.2-alpha.2 <=0.3.0-rc.1', runtime, priority: 10, status: 'supported', introducedIn: '0.2.2-alpha.2',
+    add({ id: 'session-external-compaction-pressure-basic', capability: 'session.external-compaction-pressure', supportedDsh: '>=0.2.2-alpha.2 <=0.3.0-rc.3', runtime, priority: 10, status: 'supported', introducedIn: '0.2.2-alpha.2',
       detect: supportsExternalCompactionPressure, create: createExternalCompactionPressureAdapter })
     for (const [capability, id] of [['plugin.update.inspect', 'plugin-manager-inspect-021'], ['plugin.update.apply', 'plugin-manager-install-021']] as const) {
       add({ id, capability, supportedDsh: '>=0.2.1-rc.2', runtime, priority: 10, status: 'supported', introducedIn: '0.2.1-rc.2',
@@ -77,6 +83,9 @@ export function createDshCapabilityRegistry(
     }
     add({ id: 'plugin-host-version-020', capability: 'plugin.host.activation-status', supportedDsh: range020, runtime, priority: 10,
       status: 'supported', introducedIn: '0.2.0-rc.2', detect: () => true, create: () => ({ version: CODINGNS_VERSION }) })
+    const connectors = (ctx: unknown) => createConnectorAdapter(read(ctx, 'agents'), read(ctx, 'tools'), read(ctx, 'mcpManager'))
+    add({ id: 'session-external-connectors-030', capability: 'session.external-connectors', supportedDsh: '>=0.3.0-rc.1', runtime, priority: 10, status: 'supported', introducedIn: '0.3.0-rc.1',
+      detect: ctx => connectors(ctx) !== undefined, create: connectors })
     for (const role of ['member', 'lead'] as const) {
       add({ id: `agent-team-external-${role}-021`, capability: `agent-team.external-${role}`, supportedDsh: '>=0.2.1-alpha.2', runtime, priority: 10, status: 'supported', introducedIn: '0.2.1-alpha.2',
         detect: ctx => supportsExternalAgentTeam(ctx, role === 'lead'), create: createAgentTeamAdapter })
@@ -119,6 +128,10 @@ export function createDshCapabilityRegistry(
     add({ id: 'conversation-user-text-022', capability: 'conversation.user-text', supportedDsh: '>=0.2.2-alpha.2', runtime, priority: 10, status: 'supported', introducedIn: '0.2.2-alpha.2',
       detect: ctx => supportsUserText({ slots: read(ctx, 'slots'), uiConversation: read(ctx, 'uiConversation') }),
       create: ctx => createUserTextBridge({ slots: read(ctx, 'slots'), uiConversation: read(ctx, 'uiConversation') }) })
+    add({ id: 'session-panel-activities-030', capability: 'session.panel-activities', supportedDsh: '>=0.3.0-alpha.1', runtime, priority: 20, status: 'supported', introducedIn: '0.3.0-alpha.1',
+      detect: supportsSessionPanelActivities, create: ctx => createSessionPanelActivitiesAdapter(ctx, 'sessionPanelActivities') })
+    add({ id: 'session-panel-activities-023', capability: 'session.panel-activities', supportedDsh: '>=0.2.3-alpha.1 <=0.2.3-alpha.4', runtime, priority: 10, status: 'deprecated', replacement: 'session.panel-activities', introducedIn: '0.2.3-alpha.1', removableAfter: '0.4.0-0',
+      detect: supportsLegacySessionActivities, create: ctx => createSessionPanelActivitiesAdapter(ctx, 'sessionActivities') })
     add({ id: 'interaction-presentation-021', capability: 'conversation.interaction-translation', supportedDsh: range020, runtime, priority: 10,
       status: 'supported', introducedIn: '0.2.0-rc.2', detect: ctx => supportsInteractionPresentation({ slots: read(ctx, 'slots') }), create: createInteractionPresentationBridge })
     addDsh020ClientRoutes(add, range020, facts)

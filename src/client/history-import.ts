@@ -113,8 +113,7 @@ export function HistoryImportControl(props: { t: CodingNsTranslator; rpc: Coding
   const matches=groups.flatMap(group=>group.rows).sort((a,b)=>b.modifiedAt-a.modifiedAt||a.key.localeCompare(b.key))
   const visible=workspace ? groups.find(g=>g.cwd===workspace)?.rows??[] : matches
   const warningGroups=historyWarnings(warnings)
-  const tr=(key:string)=>t('historyImport.'+key)
-  const label=(row:HistoryCandidate)=>row.title!==row.providerSessionId && historyTitle(row.title) ? row.title : tr('untitled')
+  const label=(row:HistoryCandidate)=>row.title!==row.providerSessionId && historyTitle(row.title) ? row.title : t('historyImport.untitled')
   const option=(value:string,title:string)=>h('option',{key:value,value},title)
   const choose=(path:string,title:string,n:number)=>h('button',{key:path,type:'button',title:path||title,'aria-pressed':workspace===path,onClick:()=>setWorkspace(path)},
     h('span',null,title,path&&h('small',{dir:'rtl'},h('bdi',null,path))),h('span',null,n))
@@ -127,38 +126,38 @@ export function HistoryImportControl(props: { t: CodingNsTranslator; rpc: Coding
       onClick: () => show(view),
     }, label)
   return h(Fragment,null,
-    action('discover', tr('open'), tr('title')),
-    action('imported', tr('syncAction'), tr('syncImported')),
-    open&&h(DshModal,{open:true,className:'cn-history-picker',title:tr(mode==='imported'?'syncImported':'title'),closeLabel:tr('close'),onClose:()=>setOpen(false)},
+    action('discover', t('historyImport.open'), t('historyImport.title')),
+    action('imported', t('historyImport.syncAction'), t('historyImport.syncImported')),
+    open&&h(DshModal,{open:true,className:'cn-history-picker',title:(mode==='imported' ? t('historyImport.syncImported') : t('historyImport.title')),closeLabel:t('historyImport.close'),onClose:()=>setOpen(false)},
       h('style',null,pickerStyles),
       h('div',{className:'cn-h-tools'},
         mode==='discover'&&h('select',{'aria-label':'Agent',value:agent,disabled:syncing||busy,onChange:e=>setAgent((e.currentTarget as HTMLSelectElement).value as HistoryAgent)},option('codex','Codex'),option('claude-code','Claude Code')),
-        h('input',{type:'search','data-modal-autofocus':'',value:filter,placeholder:tr('search'),'aria-label':tr('search'),onChange:e=>{setFilter(e.currentTarget.value)}}),
-        mode==='discover'&&h('select',{'aria-label':tr('status'),value:status,onChange:e=>{setStatus((e.currentTarget as HTMLSelectElement).value);setWorkspace('')}},option('all',tr('anyStatus')),option('new',tr('notYet')),option('imported',tr('imported')),option('blocked',tr('blocked'))),
-        h(DshButton,{disabled:busy||syncing,onClick:()=>scanning?scan.current?.abort():setRefresh(n=>n+1)},tr(scanning?'stopScan':'refresh'))),
+        h('input',{type:'search','data-modal-autofocus':'',value:filter,placeholder:t('historyImport.search'),'aria-label':t('historyImport.search'),onChange:e=>{setFilter(e.currentTarget.value)}}),
+        mode==='discover'&&h('select',{'aria-label':t('historyImport.status'),value:status,onChange:e=>{setStatus((e.currentTarget as HTMLSelectElement).value);setWorkspace('')}},option('all',t('historyImport.anyStatus')),option('new',t('historyImport.notYet')),option('imported',t('historyImport.imported')),option('blocked',t('historyImport.blocked'))),
+        h(DshButton,{disabled:busy||syncing,onClick:()=>scanning?scan.current?.abort():setRefresh(n=>n+1)},(scanning ? t('historyImport.stopScan') : t('historyImport.refresh')))),
       h('div',{className:'cn-h-meta'},
-        h('span',{role:'status'},scanning?tr('scanning')+' · ':'',t('historyImport.found',{count:visible.length,total:rows.length})),
-        mode==='discover'&&agent==='codex'&&h('label',null,h('input',{type:'checkbox',checked:scope==='all',disabled:busy||syncing,onChange:e=>setScope(e.currentTarget.checked?'all':'primary')}),tr('allFiles'))),
+        h('span',{role:'status'},scanning?t('historyImport.scanning')+' · ':'',t('historyImport.found',{count:visible.length,total:rows.length})),
+        mode==='discover'&&agent==='codex'&&h('label',null,h('input',{type:'checkbox',checked:scope==='all',disabled:busy||syncing,onChange:e=>setScope(e.currentTarget.checked?'all':'primary')}),t('historyImport.allFiles'))),
       scanError&&h('div',{role:'alert'},scanError),
       warningGroups.length>0&&h('details',{style:{fontSize:12,maxHeight:92,overflow:'auto'}},
         h('summary',{style:{cursor:'pointer'}},t('historyImport.warnings',{count:warningGroups.length})),
         ...warningGroups.map(({message,count})=>h('div',{key:message,style:{overflowWrap:'anywhere'}},message,' × ',count))),
       h('div',{className:'cn-h-grid'},
-        h('nav',{'aria-label':tr('workspaces')},choose('',tr('workspaces'),matches.length),...workspaces.filter(g=>g.cwd===workspace||counts.has(g.cwd)).map(g=>choose(g.cwd,g.name,counts.get(g.cwd)??0))),
+        h('nav',{'aria-label':t('historyImport.workspaces')},choose('',t('historyImport.workspaces'),matches.length),...workspaces.filter(g=>g.cwd===workspace||counts.has(g.cwd)).map(g=>choose(g.cwd,g.name,counts.get(g.cwd)??0))),
         h('div',{className:'cn-h-results',ref:list},
-          !visible.length&&h('div',{style:{padding:24,textAlign:'center'}},scanning?tr('scanning'):scanned?tr('noMatches'):tr('empty')),
+          !visible.length&&h('div',{style:{padding:24,textAlign:'center'}},scanning?t('historyImport.scanning'):scanned?t('historyImport.noMatches'):t('historyImport.empty')),
           ...visible.slice(0,limit).map(row=>h('article',{key:row.key},
             h('details',null,
               h('summary',{title:label(row)},
                 h('span',{className:'cn-h-line'},h('strong',null,label(row)),h('time',null,Number.isFinite(row.modifiedAt)?historyTime(new Date(row.modifiedAt).toISOString()):'')),
                 row.preview&&row.preview!==label(row)&&h('span',{className:'cn-h-preview'},row.preview)),
-              h('div',{className:'cn-h-extra'},row.preview&&h('p',null,row.preview),h('div',null,row.cwd),row.originalCwd&&h('div',null,tr('originalPath'), ' · ',row.originalCwd),h('code',null,row.providerSessionId),row.unavailable&&h('div',null,row.unavailable))),
+              h('div',{className:'cn-h-extra'},row.preview&&h('p',null,row.preview),h('div',null,row.cwd),row.originalCwd&&h('div',null,t('historyImport.originalPath'), ' · ',row.originalCwd),h('code',null,row.providerSessionId),row.unavailable&&h('div',null,row.unavailable))),
             h('div',{className:'cn-h-line'},
-              h('small',{title:row.cwd},[row.agent==='codex'?'Codex':'Claude Code',row.originalCwd?row.cwd:row.cwd.split(/[\\/]/).filter(Boolean).pop()||row.cwd,row.subagent?tr('child'):'',row.agentCreated?tr('agentCreated'):'',row.archived?tr('archived'):'',row.targetSessionId?tr(row.complete?'imported':'partial'):''].filter(Boolean).join(' · ')),
-              row.unavailable?h('span',{style:{fontSize:12,color:'var(--dsw-alias-state-warning-primary,#a96900)'},title:row.unavailable},tr('blocked')):h(DshButton,{disabled:busy||syncing||scanning,onClick:()=>void sync(row.key)},tr(row.targetSessionId?'sync':'import'))))),
-          visible.length>limit&&h(DshButton,{onClick:()=>setLimit(n=>n+40)},tr('more')))),
-      h('div',{className:'cn-h-meta'},h('span',{role:'status'},notice||tr('tip')),
-        syncing&&h(DshButton,{disabled:stopping||busy,onClick:()=>void pauseJob()},tr(stopping?'stopping':'pause')))))
+              h('small',{title:row.cwd},[row.agent==='codex'?'Codex':'Claude Code',row.originalCwd?row.cwd:row.cwd.split(/[\\/]/).filter(Boolean).pop()||row.cwd,row.subagent?t('historyImport.child'):'',row.agentCreated?t('historyImport.agentCreated'):'',row.archived?t('historyImport.archived'):'',row.targetSessionId?(row.complete ? t('historyImport.imported') : t('historyImport.partial')):''].filter(Boolean).join(' · ')),
+              row.unavailable?h('span',{style:{fontSize:12,color:'var(--dsw-alias-state-warning-primary,#a96900)'},title:row.unavailable},t('historyImport.blocked')):h(DshButton,{disabled:busy||syncing||scanning,onClick:()=>void sync(row.key)},(row.targetSessionId ? t('historyImport.sync') : t('historyImport.import')))))),
+          visible.length>limit&&h(DshButton,{onClick:()=>setLimit(n=>n+40)},t('historyImport.more')))),
+      h('div',{className:'cn-h-meta'},h('span',{role:'status'},notice||t('historyImport.tip')),
+        syncing&&h(DshButton,{disabled:stopping||busy,onClick:()=>void pauseJob()},(stopping ? t('historyImport.stopping') : t('historyImport.pause'))))))
 }
 
 const pickerStyles = `

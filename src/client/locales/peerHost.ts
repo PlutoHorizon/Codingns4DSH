@@ -85,6 +85,7 @@ export const en: Record<string, string> = {
   'peerHost.stateActive': 'The preboot shim has taken over the page Transport; the native Connection of this page keeps reusing the same instance.',
   'peerHost.statePending': 'The preboot shim is installed with CodingNS; it takes effect as soon as PeerHost is enabled, and native workspaces read the aggregate Transport directly.',
   'peerHost.crossHostAgentHostLabel': 'Agent Host',
+  'peerHost.crossHostUnsupportedGroup': 'Not available across Hosts ({count})',
   'peerHost.crossHostLocalHost': 'Local',
   'peerHost.crossHostBadge': 'Agent: {host}',
   'peerHost.crossHostSelectHint': 'Choose which Host runs the Agent for this workspace (files, terminal, and debug stay on the workspace Host).',
@@ -93,7 +94,8 @@ export const en: Record<string, string> = {
   'peerHost.crossHostUpgradeHint': 'Upgrade plugin to support cross-host Agent',
   'peerHost.crossHostOfflineHint': 'Host unavailable',
   'peerHost.crossHostSwitching': 'Switching…',
-  'peerHost.crossHostAdapterUnsupported': 'Unsupported cross-host',
+  'peerHost.crossHostAgentsLoading': 'Loading Agents…',
+  'peerHost.crossHostRolesUnavailable': "Couldn't load roles from this host. If CodingNS on it isn't up to date, update it first.",
 }
 
 export const zh: Record<string, string> = {
@@ -177,6 +179,7 @@ export const zh: Record<string, string> = {
   'peerHost.stateActive': 'preboot shim 已接管页面 Transport；本次页面的原生 Connection 将继续复用同一实例。',
   'peerHost.statePending': 'preboot shim 已随 CodingNS 安装；启用 PeerHost 后立即生效，原生工作区会直接读取聚合 Transport。',
   'peerHost.crossHostAgentHostLabel': 'Agent 执行主机',
+  'peerHost.crossHostUnsupportedGroup': '不支持跨 Host（{count}）',
   'peerHost.crossHostLocalHost': '本机',
   'peerHost.crossHostBadge': 'Agent: {host}',
   'peerHost.crossHostSelectHint': '选择运行 Agent 的主机（文件、终端与调试仍留在工作区所在主机）。',
@@ -185,5 +188,6 @@ export const zh: Record<string, string> = {
   'peerHost.crossHostUpgradeHint': '请升级目标 Host 插件以支持跨 Host',
   'peerHost.crossHostOfflineHint': '主机暂不可用',
   'peerHost.crossHostSwitching': '切换中…',
-  'peerHost.crossHostAdapterUnsupported': '不支持跨 Host',
+  'peerHost.crossHostAgentsLoading': '正在加载 Agent…',
+  'peerHost.crossHostRolesUnavailable': '暂时读不到这台主机的角色。如果它上面的 CodingNS 不是最新版本，请先更新。',
 }

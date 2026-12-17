@@ -129,7 +129,8 @@ test('Agent 选择器位于模型左侧并显示完整 Provider Logo', async () 
   assert.match(slotSource, /role: 'menuitemradio'/u)
   assert.match(slotSource, /CIRCULAR_PROVIDER_ICON_IDS = new Set\(\['gemini', 'grok'\]\)/u)
   assert.match(slotSource, /CIRCULAR_PROVIDER_ICON_IDS\.has\(adapterId\) \? \{ \.\.\.style, borderRadius: '50%' \} : style/u)
-  assert.equal(slotSource.match(/createElement\(NativeDropdownChevron/g)?.length, 2)
+  // Agent 触发器、不支持项展开、模型触发器各使用一次。
+  assert.equal(slotSource.match(/createElement\(NativeDropdownChevron/g)?.length, 3)
   assert.match(slotSource, /createElement\(NativeDropdownChevron, \{ open, locked \}\)/u)
   assert.match(slotSource, /viewBox: '0 0 14 14'/u)
   assert.match(slotSource, /M11\.8486 5\.5L11\.4238 5\.92383/u)
@@ -298,13 +299,26 @@ test('订阅重置清理当前账号的所有模型缓存，并保留其他账�
     ['codex|official-other|gpt-a', '另一账号额度'],
     ['codex||gpt-a', '未指定提供商的额度'],
     ['claude-code|official|claude', '其他 Agent 额度'],
+    [JSON.stringify(['codex', 'official', 'gpt-c', 'session-1', '']), 'JSON 键同账号额度'],
+    [JSON.stringify(['codex', '', 'gpt-d', 'session-2', '']), 'JSON 键默认提供商额度'],
+    [JSON.stringify(['antigravity', '', 'gemini-4-neon', 'session-3', '']), '其他 Agent JSON 键'],
   ])
   invalidateSubscriptionUsageCache(cache, 'codex', 'official')
-  assert.deepEqual([...cache.keys()], ['codex|official-other|gpt-a', 'codex||gpt-a', 'claude-code|official|claude'])
+  assert.deepEqual([...cache.keys()], [
+    'codex|official-other|gpt-a',
+    'codex||gpt-a',
+    'claude-code|official|claude',
+    JSON.stringify(['codex', '', 'gpt-d', 'session-2', '']),
+    JSON.stringify(['antigravity', '', 'gemini-4-neon', 'session-3', '']),
+  ])
   invalidateSubscriptionUsageCache(cache, 'codex', null)
-  assert.deepEqual([...cache.keys()], ['codex|official-other|gpt-a', 'claude-code|official|claude'])
+  assert.deepEqual([...cache.keys()], [
+    'codex|official-other|gpt-a',
+    'claude-code|official|claude',
+    JSON.stringify(['antigravity', '', 'gemini-4-neon', 'session-3', '']),
+  ])
   invalidateSubscriptionUsageCache(cache, 'missing', null)
-  assert.equal(cache.size, 2)
+  assert.equal(cache.size, 3)
 })
 
 test('Agent settings reuse provider logos and keep compact rows responsive', async () => {

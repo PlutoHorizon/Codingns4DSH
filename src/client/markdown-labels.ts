@@ -20,4 +20,3 @@ export function createMarkdownLabels(chatT: (key: string) => string): MarkdownTr
     footnotes: chatT('markdown.footnotes'),
   }
 }
-

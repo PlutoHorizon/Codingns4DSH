@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createElement, type ReactElement, type ReactNode } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { modelMenuLeftOffset, registerCliConversationSlots, useCliSessionTranslationEnabled } from '../src/client/cli-slots.js'
+import { agentMenuLeftOffset, modelMenuLeftOffset, selectableAgentsForSession, registerCliConversationSlots, useCliSessionTranslationEnabled } from '../src/client/cli-slots.js'
 import { resolveCodingNsTranslator } from '../src/client/locale.js'
 import { SESSION_TRANSLATION_ADAPTER_IDS } from '../src/shared/contracts/session-translation.js'
 import type { CodingNsCliModelGroup } from '../src/shared/contracts/cli-adapter.js'
@@ -335,6 +335,54 @@ test('Antigravity 模型目录初次落入回退态时，重新打开模型选�
   } finally { renderer.dispose(); probe.dispose() }
 })
 
+test('ZCode 占位和空目录自动重试，保留已选模型和思考等级，手动刷新可恢复', async (ctx) => {
+  ctx.mock.timers.enable({ apis: ['setTimeout'] })
+  const modelId = 'account:bigmodel-individual-coding-plan/GLM-5.4'
+  const probe = createProbe('zcode', { modelId, translationEnabled: false, modelGroups: [
+    { id: 'plan', name: 'Plan', models: [{ id: modelId, name: 'GLM-5.4', efforts: ['low', 'high', 'max'] }] },
+  ] })
+  const original = probe.rpc.call
+  const refreshes: boolean[] = []
+  probe.rpc.call = async (channel, endpoint, payload) => {
+    if (endpoint === 'cli/models' && payload.adapterId === 'zcode') {
+      refreshes.push(payload.refresh === true)
+      if (refreshes.length === 1) return { ok: true, value: {
+        groups: [{ id: 'zcode', name: 'ZCode', models: [{ id: 'provider-default', name: 'Default', efforts: [] }] }],
+        currentModel: null, currentEffort: null,
+      } }
+      if (refreshes.length === 2) return { ok: true, value: { groups: [], currentModel: null, currentEffort: null } }
+      if (refreshes.length === 4) throw Error('offline')
+    }
+    return original(channel, endpoint, payload)
+  }
+  const slot = probe.registered.get('codingns4dsh-model')!
+  const renderer = createHookRenderer(slot.component, slot.props, { checkHookOrder: true })
+  const find = (key: string) => elementWhere(renderer.render(), e => e.key === key)
+  const trigger = () => elementWhere(renderer.render(), e => e.props['aria-haspopup'] === 'menu')!
+  try {
+    renderer.render(); await flush()
+    renderer.render(); await flush()
+    assert.doesNotMatch(trigger().props['aria-label'], /account:/)
+    assert.match(trigger().props['aria-label'], /high/)
+    ctx.mock.timers.tick(2_000); await flush()
+    ctx.mock.timers.tick(6_000); await flush()
+    assert.deepEqual(refreshes, [false, true, true])
+    assert.match(trigger().props['aria-label'], /GLM-5\.4.*high/)
+    trigger().props.onClick()
+    find('refresh-models')!.props.onClick()
+    renderer.render(); await flush()
+    assert.match(trigger().props['aria-label'], /GLM-5\.4.*high/)
+    find('refresh-models')!.props.onClick()
+    renderer.render(); await flush()
+    find('effort')!.props.onClick()
+    assert.ok(find('max'))
+    assert.equal(find('high')?.props['aria-checked'], true)
+    assert.equal(probe.calls.filter(c => c.endpoint === 'cli/session/set').length, 0)
+    ctx.mock.timers.tick(30_000); await flush()
+    assert.deepEqual(refreshes, [false, true, true, true, true])
+  } finally { renderer.dispose(); probe.dispose() }
+})
+
 test('Claude model menu keeps context variants distinct and submits their exact IDs', async () => {
   const models = [
     { id: 'hl/claude-sonnet-5-5', name: 'Claude Sonnet 5.5 · hl', efforts: ['high'], source: 'magpie' as const, magpieProviderId: 'hl' },
@@ -385,6 +433,22 @@ test('model submenu stays constrained to the picker width and exposes full names
 test('model menu horizontal offset clamps an off-screen anchor into the viewport', () => {
   assert.equal(modelMenuLeftOffset(520, 880, 420, 0, 660), -292, 'right-aligned menu is shifted left into the viewport')
   assert.equal(modelMenuLeftOffset(-120, 240, 420, 0, 660), 132, 'left-shifted anchor is shifted right into the viewport')
+})
+
+test('Agent menu stays left-aligned when it fits and is pushed back into narrow viewports', () => {
+  assert.equal(agentMenuLeftOffset(40, 300, 0, 1280), 0, 'desktop menu keeps its left alignment')
+  assert.equal(agentMenuLeftOffset(330, 320, 0, 390), -272, 'right-side mobile trigger shifts the menu left into the viewport')
+  assert.equal(agentMenuLeftOffset(4, 238, 0, 390), 8, 'anchor hugging the left edge keeps a 12px margin')
+  // 展开期间菜单停在屏幕上的原位置：触发按钮变宽往左挪了 40px，菜单仍停在 300。
+  assert.equal(agentMenuLeftOffset(260, 238, 0, 1280, 300), 40, 'an open menu stays where it was on screen')
+  // 外层页面卡片只到 840：菜单按卡片右边缘收回，而不是按更宽的窗口。
+  assert.equal(agentMenuLeftOffset(600, 300, 0, 840), -72, 'the menu stays inside a clipping card narrower than the window')
+})
+
+test('Agent menu hides adapters that cannot run in a cross-host session', () => {
+  const agents = [{ id: 'dsh' }, { id: 'claude-code' }, { id: 'doubao' }]
+  assert.deepEqual(selectableAgentsForSession(agents, false).map((agent) => agent.id), ['dsh', 'claude-code', 'doubao'])
+  assert.deepEqual(selectableAgentsForSession(agents, true).map((agent) => agent.id), ['dsh', 'claude-code'])
 })
 
 test('Agent catalog failures remain visible and a retry restores the external Agents', async () => {
@@ -457,7 +521,7 @@ test('DSH 原生会话保留原生模型席位，不显示独立的翻译按钮'
 })
 
 test('the settings icon precedes the master switch and opens a dialog for native and external models', async () => {
-  for (const adapterId of ['dsh', 'codex']) {
+  for (const adapterId of ['dsh', 'codex', 'zcode']) {
     const probe = createProbe(adapterId, { translationEnabled: false })
     const slot = probe.registered.get('codingns4dsh-model')!
     const dom = createNativeMenuProbe()
@@ -1127,4 +1191,45 @@ test('空白外部 Agent 会话停用 Team 不需要确认，开启也不需要�
     assert.equal(elementWhere(renderer.render(), (element) => element.props.title === t('cli.teamModeDisableTitle')), undefined)
     assert.deepEqual(probe.calls.filter((call) => call.endpoint === 'cli/team/mode').map((call) => call.payload), [{ sessionId: probe.sessionId, enabled: false }])
   } finally { renderer.dispose(); probe.dispose() }
+})
+
+test('手机浏览器打开模型搜索与清除搜索时不自动聚焦输入框，桌面浏览器保留自动聚焦', async () => {
+  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  const setMockWindow = (value: unknown): void => {
+    Object.defineProperty(globalThis, 'window', { configurable: true, value })
+  }
+  try {
+    for (const [label, win, expectedFocuses] of [
+      ['手机触摸端', { innerWidth: 390, navigator: { userAgent: 'Android', maxTouchPoints: 5 } }, 0],
+      ['桌面端', { innerWidth: 1366, navigator: { userAgent: 'Windows NT', maxTouchPoints: 0 } }, 2],
+    ] as const) {
+      setMockWindow(win)
+      const probe = createProbe('codex', { modelGroups: searchModelGroups, modelId: 'alpha-one' })
+      const slot = probe.registered.get('codingns4dsh-model')!
+      const renderer = createHookRenderer(slot.component, slot.props, { checkHookOrder: true })
+      try {
+        let tree = await openModelPane(renderer)
+        const search = searchBox(tree)!
+        let focusCount = 0
+        const refObject = (search as any).ref as { current: { focus(): void } | null }
+        refObject.current = { focus() { focusCount += 1 } }
+        // 模拟关闭后再重新打开模型列表（触发 open/pane/showModelSearch effect）。
+        elementWhere(tree, (element) => element.type === 'button' && element.props['aria-haspopup'] === 'menu')!.props.onClick()
+        tree = renderer.render()
+        elementWhere(tree, (element) => element.type === 'button' && element.props['aria-haspopup'] === 'menu')!.props.onClick()
+        tree = renderer.render()
+        elementWhere(tree, (element) => element.key === 'model')!.props.onClick()
+        tree = renderer.render()
+        assert.equal(focusCount, expectedFocuses === 0 ? 0 : 1, `${label}打开模型列表时的搜索框聚焦次数`)
+
+        searchBox(tree)!.props.onChange({ currentTarget: { value: 'beta' } })
+        tree = renderer.render()
+        elementWhere(tree, (element) => element.key === 'clear')!.props.onClick()
+        assert.equal(focusCount, expectedFocuses, `${label}点击清除搜索后的搜索框聚焦次数`)
+      } finally { renderer.dispose(); probe.dispose() }
+    }
+  } finally {
+    if (originalWindow === undefined) Reflect.deleteProperty(globalThis, 'window')
+    else Object.defineProperty(globalThis, 'window', originalWindow)
+  }
 })

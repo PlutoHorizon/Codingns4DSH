@@ -1,11 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { FeatureRegistry } from '../src/features/registry.js'
 import { CodingNsRpcTable } from '../src/host/rpc-table.js'
 import { createAgentRolesFeature } from '../src/host/features/agent-roles.js'
+import { createCliAdaptersFeature } from '../src/host/cli-adapters/feature.js'
+import { CodingNsCliAdapterRegistry } from '../src/host/cli-adapters/registry.js'
 import type { CodingNsHostServices } from '../src/host/features/types.js'
 import { createRoleAvatarHandler } from '../src/host/roles/avatar-assets.js'
 import { generateRoleAvatar } from '../src/host/roles/avatar-generator.js'
@@ -35,6 +37,46 @@ test('frontmatter preserves multiline Markdown body verbatim', () => {
   assert.equal(parsed.frontmatter.name, 'Security: Auditor')
   assert.equal(parsed.frontmatter.description, 'Finds blocking defects #1')
   assert.equal(parsed.body, body)
+})
+
+test('RoleStore upgrades untouched legacy English defaults to Chinese and keeps user edits', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codingns-roles-legacy-'))
+  try {
+    const rolesDir = join(dir, 'roles')
+    await mkdir(rolesDir, { recursive: true })
+    const legacyFile = (name: string, description: string, body: string) => [
+      '---',
+      `name: ${name}`,
+      `description: ${description}`,
+      'avatar: builtin:lead',
+      'accentColor: mist',
+      'adapterId: dsh',
+      'updatedAt: 2026-12-01T00:00:00.000Z',
+      '---',
+      body,
+      '',
+    ].join('\n')
+    await writeFile(join(rolesDir, 'lead.md'), legacyFile(
+      'Lead Engineer',
+      'Splits complex work, delegates subtasks to child sessions or Team members, and verifies integration.',
+      `# Lead Engineer
+
+- Inspect the codebase first, then break work into small, independently verifiable subtasks.
+- Delegate focused implementation, research, and review work to child sessions or Team members while owning architecture, interfaces, and final verification.
+- Specify clear scope, file boundaries, and test commands for every subtask, and verify real outputs before reporting completion.`,
+    ), 'utf8')
+    await writeFile(join(rolesDir, 'reviewer.md'), legacyFile('Code Reviewer', 'My own tweaked description', '# Code Reviewer\n\nCustom body.'), 'utf8')
+    await writeFile(join(rolesDir, '.initialized.json'), '{"initializedAt":"2026-12-01T00:00:00.000Z","version":1}\n', 'utf8')
+
+    const store = new RoleStore({ stateDir: dir })
+    const bySlug = new Map((await store.list()).roles.map((role) => [role.slug, role]))
+    assert.equal(bySlug.get('lead')?.name, '总控工程师')
+    assert.match(bySlug.get('lead')?.instructions ?? '', /^# 总控工程师/)
+    assert.equal(bySlug.get('reviewer')?.name, 'Code Reviewer')
+    assert.equal(bySlug.get('reviewer')?.description, 'My own tweaked description')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })
 
 test('RoleStore seeds defaults once, tolerates malformed files, and supports CRUD', async () => {
@@ -249,7 +291,7 @@ test('all 36 built-in avatars inline as data URIs and adapter image generator ca
 
   const dir = await mkdtemp(join(tmpdir(), 'codingns-roles-adapter-img-'))
   try {
-    const store = new RoleStore({ directory: dir })
+    const store = new RoleStore({ stateDir: dir })
     let receivedPrompt = ''
     const fakeRunner = {
       getAdapterDisplayName: (adapterId: string) => (adapterId === 'doubao' ? 'Doubao App' : adapterId),
@@ -293,6 +335,29 @@ test('all 36 built-in avatars inline as data URIs and adapter image generator ca
       /did not return an image/u,
     )
   } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('cli/roles lists the Agent Host roles for the picker without sending role instructions', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codingns-cli-roles-'))
+  const table = new CodingNsRpcTable()
+  const service = new AgentRoleService({ stateDir: dir, locale: () => 'zh-CN' })
+  const registry = new CodingNsCliAdapterRegistry([{ descriptor: { id: 'codex', name: 'Codex' } } as never])
+  const features = new FeatureRegistry<CodingNsHostServices>({ rpc: table, agentRoles: service })
+  features.register(createCliAdaptersFeature({ registry }) as never)
+  try {
+    await features.start('cliAdapters')
+    const target = table.resolve('cli/roles')
+    assert.ok(target)
+    const listed = await target.handler(target.action, { locale: 'zh-CN', sessionId: 'peer-session' }) as { roles: readonly { slug: string; name: string; instructions: string }[] }
+    const expected = await service.list('zh-CN')
+    assert.deepEqual(listed.roles.map((role) => role.slug), expected.roles.map((role) => role.slug))
+    assert.ok(listed.roles.length > 0)
+    assert.ok(listed.roles.every((role) => role.instructions === ''), 'role instructions stay on the Agent Host')
+    assert.deepEqual(Object.keys(listed), ['roles'], 'local role directory paths are not exposed to other Hosts')
+  } finally {
+    await features.disable('cliAdapters')
     await rm(dir, { recursive: true, force: true })
   }
 })

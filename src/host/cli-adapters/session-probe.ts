@@ -1,6 +1,7 @@
-import { open, readdir, stat } from 'node:fs/promises'
+import { open, readdir, stat, type FileHandle } from 'node:fs/promises'
 import type { Dirent } from 'node:fs'
 import { dirname, join } from 'node:path'
+import { createZstdDecompress } from 'node:zlib'
 import type { CodingNsCliSessionProbeInput, CodingNsCliSessionProbeResult } from './driver.js'
 
 export interface StoredSessionProbeOptions {
@@ -42,7 +43,7 @@ export async function probeStoredSession(
   for (const root of options.roots) {
     try {
       throwIfAborted(input.signal)
-      const entries = await walk(root, options.maxDepth ?? 6, input.signal)
+      const entries = await walk(root, options.maxDepth ?? 6, input.signal, input.bypassDirectoryCache === true)
       accessibleRoots += 1
       for (const entry of entries) if (options.matches(entry.path, entry.entry, providerSessionId)) candidates.push(entry.path)
     } catch (error) {
@@ -79,11 +80,18 @@ export async function probeStoredSession(
 }
 
 /** 读取 JSONL 第一条非空记录，限制读取量，避免为一次探测加载完整历史。 */
-export async function readFirstJsonRecord(path: string): Promise<Record<string, unknown> | null> {
+export async function readFirstJsonRecord(path: string, signal?: AbortSignal): Promise<Record<string, unknown> | null> {
   const handle = await open(path, 'r')
   try {
-    const buffer = new Uint8Array(64 * 1024)
-    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0)
+    const buffer = Buffer.allocUnsafe(64 * 1024)
+    let bytesRead = 0
+    if (path.endsWith('.jsonl.zst')) {
+      const decompressed = await readZstdPrefix(handle, buffer, signal)
+      if (decompressed === null) return null
+      bytesRead = decompressed
+    } else {
+      bytesRead = (await handle.read(buffer, 0, buffer.length, 0)).bytesRead
+    }
     const line = new TextDecoder().decode(buffer.subarray(0, bytesRead)).split(/\r?\n/u).find((value) => value.trim() !== '')
     if (line === undefined) return null
     const value: unknown = JSON.parse(line)
@@ -91,6 +99,55 @@ export async function readFirstJsonRecord(path: string): Promise<Record<string, 
   } finally {
     await handle.close()
   }
+}
+
+function hasFirstJsonLine(buffer: Buffer, bytesRead: number): boolean {
+  return buffer.subarray(0, bytesRead).toString('utf8').trimStart().includes('\n')
+}
+
+/**
+ * 读取最多 128 KiB 的 zstd 压缩前缀并解压至 buffer（最多 64 KiB）或首个完整换行符。
+ *
+ * Node 24.9.0 的 createZstdDecompress 在单个帧结束后即终止流，不会自动继续解后续拼接帧；
+ * 因此按 decoder.bytesWritten 推进偏移逐帧解压，同时兼容单帧和多帧拼接的 .jsonl.zst。
+ */
+async function readZstdPrefix(handle: FileHandle, buffer: Buffer, signal?: AbortSignal): Promise<number | null> {
+  const compressed = Buffer.allocUnsafe(128 * 1024)
+  let compressedLength = 0
+  while (compressedLength < compressed.length) {
+    throwIfAborted(signal)
+    const { bytesRead } = await handle.read(compressed, compressedLength, compressed.length - compressedLength, compressedLength)
+    if (bytesRead === 0) break
+    compressedLength += bytesRead
+  }
+  const input = compressed.subarray(0, compressedLength)
+  let offset = 0
+  let bytesRead = 0
+  while (offset < input.length && bytesRead < buffer.length && !hasFirstJsonLine(buffer, bytesRead)) {
+    throwIfAborted(signal)
+    const decoder = createZstdDecompress()
+    const onAbort = (): void => { decoder.destroy(signal?.reason as Error) }
+    signal?.addEventListener('abort', onAbort, { once: true })
+    try {
+      decoder.end(input.subarray(offset))
+      for await (const chunk of decoder) {
+        bytesRead += (chunk as Buffer).copy(buffer, bytesRead)
+        if (hasFirstJsonLine(buffer, bytesRead) || bytesRead === buffer.length) break
+      }
+      if (hasFirstJsonLine(buffer, bytesRead) || bytesRead === buffer.length) break
+      const consumed = decoder.bytesWritten
+      if (consumed <= 0) break
+      offset += consumed
+    } catch (error) {
+      if (errorCode(error)?.startsWith('ZSTD_error_') || errorCode(error) === 'Z_BUF_ERROR') return null
+      throw error
+    } finally {
+      signal?.removeEventListener('abort', onAbort)
+      decoder.on('error', () => undefined)
+      decoder.destroy()
+    }
+  }
+  return bytesRead
 }
 
 export async function findJsonlRecord(
@@ -174,8 +231,72 @@ async function validateCandidate(
   }
 }
 
-async function walk(root: string, maxDepth: number, signal?: AbortSignal): Promise<Array<{ path: string; entry: Dirent }>> {
-  const found: Array<{ path: string; entry: Dirent }> = []
+/** 批量 listSessions 探测复用目录快照的短窗口（严格小于默认 2000ms 的 missing 二次确认延迟）。 */
+const WALK_CACHE_TTL_MS = 1_500
+const WALK_CACHE_MAX_ENTRIES = 32
+
+type WalkEntry = { readonly path: string; readonly entry: Dirent }
+
+const walkSnapshotCache = new Map<string, { readonly entries: readonly WalkEntry[]; readonly expiresAt: number }>()
+const walkInFlight = new Map<string, { readonly controller: AbortController; readonly promise: Promise<readonly WalkEntry[]>; waiters: number }>()
+
+/** 供测试清理进程内目录扫描缓存。 */
+export function clearSessionProbeWalkCache(): void {
+  walkSnapshotCache.clear()
+}
+
+async function walk(
+  root: string,
+  maxDepth: number,
+  signal?: AbortSignal,
+  bypassCache = false,
+): Promise<readonly WalkEntry[]> {
+  throwIfAborted(signal)
+  if (bypassCache) return walkUncached(root, maxDepth, signal)
+  const key = `${root}\0${String(maxDepth)}`
+  const now = Date.now()
+  const cached = walkSnapshotCache.get(key)
+  if (cached !== undefined && now < cached.expiresAt) {
+    return cached.entries
+  }
+  if (cached !== undefined) walkSnapshotCache.delete(key)
+
+  let active = walkInFlight.get(key)
+  if (active === undefined) {
+    const controller = new AbortController()
+    const current = {
+      controller,
+      waiters: 0,
+      promise: walkUncached(root, maxDepth, controller.signal)
+        .then((entries) => {
+          walkSnapshotCache.delete(key)
+          walkSnapshotCache.set(key, { entries, expiresAt: Date.now() + WALK_CACHE_TTL_MS })
+          if (walkSnapshotCache.size > WALK_CACHE_MAX_ENTRIES) {
+            walkSnapshotCache.delete(walkSnapshotCache.keys().next().value!)
+          }
+          return entries
+        })
+        .finally(() => {
+          if (walkInFlight.get(key) === current) walkInFlight.delete(key)
+        }),
+    }
+    void current.promise.catch(() => undefined)
+    walkInFlight.set(key, current)
+    active = current
+  }
+  const tracked = active
+  tracked.waiters += 1
+  return waitWithProbeSignal(tracked.promise, signal, (aborted) => {
+    tracked.waiters -= 1
+    if (aborted && tracked.waiters === 0) {
+      if (walkInFlight.get(key) === tracked) walkInFlight.delete(key)
+      tracked.controller.abort()
+    }
+  })
+}
+
+async function walkUncached(root: string, maxDepth: number, signal?: AbortSignal): Promise<WalkEntry[]> {
+  const found: WalkEntry[] = []
   const queue: Array<{ path: string; depth: number }> = [{ path: root, depth: 0 }]
   while (queue.length > 0) {
     throwIfAborted(signal)
@@ -189,6 +310,48 @@ async function walk(root: string, maxDepth: number, signal?: AbortSignal): Promi
     }
   }
   return found
+}
+
+function waitWithProbeSignal<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+  onRelease: (aborted: boolean) => void,
+): Promise<T> {
+  if (signal === undefined) return promise.finally(() => onRelease(false))
+  if (signal.aborted) {
+    onRelease(true)
+    const error = new Error('Provider 会话探测已取消')
+    error.name = 'AbortError'
+    return Promise.reject(error)
+  }
+  return new Promise<T>((resolve, reject) => {
+    let finished = false
+    const release = (aborted: boolean): void => {
+      if (finished) return
+      finished = true
+      signal.removeEventListener('abort', handleAbort)
+      onRelease(aborted)
+    }
+    const handleAbort = (): void => {
+      release(true)
+      const error = new Error('Provider 会话探测已取消')
+      error.name = 'AbortError'
+      reject(error)
+    }
+    signal.addEventListener('abort', handleAbort, { once: true })
+    promise.then(
+      (value) => {
+        if (finished) return
+        release(false)
+        resolve(value)
+      },
+      (error: unknown) => {
+        if (finished) return
+        release(false)
+        reject(error)
+      },
+    )
+  })
 }
 
 function throwIfAborted(signal: AbortSignal | undefined): void {

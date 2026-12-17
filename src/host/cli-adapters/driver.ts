@@ -1,5 +1,14 @@
 import type { CodingNsBackgroundTurn } from './background-turn.js'
+import type {
+  CodingNsExternalBackgroundTaskSnapshot,
+  CodingNsExternalBackgroundTaskUpdate,
+} from './external-terminal-jobs.js'
 import type { ZcodeRecoveredReply } from './zcode-background-recovery.js'
+
+export type CodingNsExternalBackgroundTaskEvent =
+  | { readonly type: 'upsert'; readonly task: CodingNsExternalBackgroundTaskUpdate }
+  | { readonly type: 'snapshot'; readonly snapshot: CodingNsExternalBackgroundTaskSnapshot }
+  | { readonly type: 'process-exit'; readonly sessionId: string; readonly adapterId: string; readonly reason?: string }
 import type {
   CodingNsCliAdapterDescriptor,
   CodingNsCliAttachment,
@@ -30,6 +39,8 @@ export interface CodingNsCliSessionProbeInput {
   readonly providerSessionId?: string
   readonly rawStoreRef?: string
   readonly cwd?: string
+  /** 强制探测或 missing 二次确认时绕过短时目录快照缓存，直接读取真实磁盘。 */
+  readonly bypassDirectoryCache?: boolean
   /** 由 Registry 的探测超时控制器提供；网络型驱动应向下传递。 */
   readonly signal?: AbortSignal
 }
@@ -83,6 +94,8 @@ export interface CodingNsCliCompactionResult {
  */
 export interface CodingNsCliDriver {
   subscribeBackgroundTurns?(listener: (turn: CodingNsBackgroundTurn) => void): () => void
+  subscribeBackgroundTasks?(listener: (event: CodingNsExternalBackgroundTaskEvent) => void): () => void
+  stopBackgroundTask?(sessionId: string, taskId: string): Promise<boolean> | boolean
   recoverBackgroundTurns?(sessionId: string, providerSessionId: string, since: number): Promise<readonly ZcodeRecoveredReply[]>
   stageRecoveredBackgroundTurn?(sessionId: string, reply: ZcodeRecoveredReply): void
   readonly descriptor: Omit<CodingNsCliAdapterDescriptor, 'installed' | 'enabled' | 'version' | 'command'>

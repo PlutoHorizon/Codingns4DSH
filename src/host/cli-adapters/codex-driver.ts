@@ -8,14 +8,15 @@ import type { CodingNsCliCompactionInput, CodingNsCliCompactionResult, CodingNsC
 import { JsonRpcProcess, JsonRpcRequestError, type JsonRpcMessage } from './json-rpc-process.js'
 import { emptyCatalog, isRecord, textValue, usageChunk } from './rpc-driver-utils.js'
 import { CODEX_CATALOG, isProviderDefaultModel } from './model-catalog.js'
-import { readLines } from './native-history-reader.js'
 import { probeStoredSession, readFirstJsonRecord } from './session-probe.js'
 import { firstToolText, normalizeToolStatus, serializeToolValue } from './tool-observation.js'
 import { isQuestionEvent, questionAnswersRecord, readAgentQuestions } from './interaction-events.js'
-import { codexBridgeArgs, codexBridgeDeveloperInstructions, codexComputerUseLaunchSettings, teamBridgeToken, type CodexComputerUseMode, type CodexComputerUseServerConfig } from '../cli-bridge/injections.js'
+import { codexBridgeArgs, codexBridgeDeveloperInstructions, codexComputerUseLaunchSettings, connectorToken, teamBridgeToken, type CodexComputerUseMode, type CodexComputerUseServerConfig } from '../cli-bridge/injections.js'
 import { CodexFileCitationNormalizer } from './codex-file-citations.js'
 import { CodexPerformanceTracker } from './codex-performance.js'
 import { detectCodexBinary } from './codex-binary.js'
+import { readAgentPlan } from './agent-plan.js'
+import { readCodexGoal } from './codex-progress.js'
 import { codexCliCandidates } from './desktop-app-runtime.js'
 
 export interface CodexAppServerDriverOptions {
@@ -300,12 +301,11 @@ export class CodexAppServerDriver implements CodingNsCliDriver {
   async probeSession(input: CodingNsCliSessionProbeInput): Promise<CodingNsCliSessionProbeResult> {
     return probeStoredSession(input, {
       roots: this.sessionRoots,
-      matches: (path, entry, id) => entry.isFile() && [id + '.jsonl', id + '.jsonl.zst'].some(suffix => basename(path).endsWith(suffix))
-        || entry.isFile() && basename(path).includes('-' + id + '_') && /\.jsonl(?:\.zst)?$/.test(path),
+      matches: (_path, entry, id) => entry.isFile() &&
+        (entry.name.endsWith(`${id}.jsonl`) || entry.name.endsWith(`${id}.jsonl.zst`) ||
+          (entry.name.includes('-' + id + '_') && /\.jsonl(?:\.zst)?$/.test(entry.name))),
       validate: async (path, id) => {
-        const record = path.endsWith('.jsonl.zst')
-          ? (await readLines(path,0,1,input.signal)).lines[0]?.value
-          : await readFirstJsonRecord(path)
+        const record = await readFirstJsonRecord(path, input.signal)
         return isRecord(record?.payload) && record.payload.id === id
       },
     })
@@ -1220,7 +1220,7 @@ export class CodexAppServerDriver implements CodingNsCliDriver {
     const permission = skillDiscovery && previous !== undefined
       ? previous.permission
       : codexLaunchPermission(input)
-    const launchFingerprint = JSON.stringify([command, this.binaryFingerprint, permission ?? null])
+    const launchFingerprint = JSON.stringify([command, this.binaryFingerprint, permission ?? null, connectorToken(input.sessionId)])
     const canDrainClosedSegment = input.splitToolSteps === true && input.resumeSegmentedTurn === true
       && previous?.segmentedTurn !== undefined && previous.segmentedTurn.terminalReason !== null
     if (sameWorkspace
@@ -1694,6 +1694,18 @@ function codexMessageToChunk(message: Record<string, any>, cwd?: string): Coding
   const method = typeof message.method === 'string' ? message.method : ''
   const type = typeof item.type === 'string' ? item.type : ''
   const text = textValue(params.delta ?? params.text ?? params.content ?? params.message)
+  if (method === 'turn/plan/updated') {
+    const items = readAgentPlan(params.plan, 'step')
+    return items === undefined ? null : { type: 'plan-update', items }
+  }
+  if (method === 'thread/goal/updated' || method === 'thread/goal/cleared') {
+    const providerSessionId = params.threadId
+    if (typeof providerSessionId !== 'string' || !providerSessionId) return null
+    if (method === 'thread/goal/cleared') return { type: 'goal-update', providerSessionId, goal: null }
+    if (!isRecord(params.goal) || params.goal.threadId !== undefined && params.goal.threadId !== providerSessionId) return null
+    const goal = readCodexGoal(params.goal)
+    return goal === null ? null : { type: 'goal-update', providerSessionId, goal }
+  }
   if (isCodexCompactionItemType(type)) {
     const details = compactionDetails(item)
     const compactionId = firstToolText(item.id, params.itemId)
@@ -1760,6 +1772,21 @@ function codexMessageToChunk(message: Record<string, any>, cwd?: string): Coding
   }
   if (method.includes('reason') || type.includes('reason')) {
     return text ? { type: 'reasoning-delta', text, ...(messageId === undefined ? {} : { messageId }) } : null
+  }
+  if (isCodexCommandOutputDelta(method)) {
+    const callId = firstToolText(params.itemId, item.callId, item.call_id, item.id)
+    const delta = typeof params.delta === 'string' ? params.delta : typeof item.delta === 'string' ? item.delta : undefined
+    if (callId !== undefined && delta !== undefined && delta !== '') {
+      return {
+        type: 'tool-event',
+        toolName: 'command_execution',
+        status: 'running',
+        callId,
+        output: delta,
+        outputMode: 'delta',
+      }
+    }
+    return null
   }
   if (isCodexToolEvent(method, type)) {
     const mcpToolName = type.replace(/[_-]/gu, '').toLowerCase() === 'mcptoolcall'
@@ -2156,6 +2183,12 @@ function isCodexNotificationForTurn(
   const notificationThreadId = readScopedId(params, ['threadId', 'thread_id'], 'thread')
   const notificationTurnId = readTurnId(message)
   if (notificationThreadId !== null && notificationThreadId !== threadId) return false
+  // Goals belong to the thread. A clear (or an update with turnId=null) can precede turn/start.
+  if (message.method === 'thread/goal/updated' || message.method === 'thread/goal/cleared') {
+    if (notificationThreadId !== threadId) return false
+    if (notificationTurnId === null) return true
+  }
+  if (message.method === 'turn/plan/updated' && (notificationThreadId === null || notificationTurnId === null)) return false
   // 权限/问题审批是 Codex 发起的 JSON-RPC 请求，必须先交给交互层，不能因
   // 它的 turnId 尚未出现在 turn/start 响应中而丢弃。
   if (message.id !== undefined && message.id !== null) return true
@@ -2266,6 +2299,11 @@ function readScopedId(value: Record<string, any> | null, keys: readonly string[]
   for (const key of keys) if (typeof value[key] === 'string' && value[key].trim()) return value[key].trim()
   const nested = value[nestedKey]
   return isRecord(nested) && typeof nested.id === 'string' && nested.id.trim() ? nested.id.trim() : null
+}
+
+function isCodexCommandOutputDelta(method: string): boolean {
+  const normalized = method.replace(/[_/-]+/gu, '').toLowerCase()
+  return normalized.includes('commandexecutionoutputdelta') || normalized.includes('execcommandoutputdelta')
 }
 
 function isCodexToolEvent(method: string, type: string): boolean {

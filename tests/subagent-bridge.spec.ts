@@ -420,7 +420,7 @@ test('MCP 入口：initialize / tools/list / tools/call 端到端经过桥接', 
     send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test', version: '1' } } })
     send({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} })
     send({ jsonrpc: '2.0', id: 2, method: 'tools/list' })
-    send({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'agent_subagent', arguments: { prompt: '分析 src' } } })
+    send({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'agent_subagent', arguments: { prompt: '分析 src', assignment_id: 'A2' } } })
     send({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'agent_subagent', arguments: { action: 'wait', child_session_id: 'child-9', timeout_ms: 1 } } })
     send({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'agent_subagent', arguments: { action: 'send', child_session_id: 'child-9', message: '请补充报告' } } })
 
@@ -430,10 +430,12 @@ test('MCP 入口：initialize / tools/list / tools/call 端到端经过桥接', 
     const tools = await waitFor(2)
     assert.deepEqual(tools.result.tools.map((tool: { name: string }) => tool.name), ['agent_subagent', 'web_search', 'web_fetch'])
     assert.match(String(tools.result.tools[0].description), /returns immediately/u)
+    assert.equal(tools.result.tools[0].inputSchema.properties.assignment_id.type, 'string')
     const call = await waitFor(3)
     assert.equal(call.result.isError, undefined)
     assert.deepEqual(call.result.content, [{ type: 'text', text: JSON.stringify({ ok: true, status: 'running', completed: false, childSessionId: 'child-9', text: '子代理已启动，等待首轮 turn/end。' }) }])
     assert.equal(dispatched.find((request) => request.action === 'start')?.runInBackground, true)
+    assert.equal(dispatched.find((request) => request.action === 'start')?.assignmentId, 'A2')
     const waiting = await waitFor(4)
     assert.equal(waiting.result.isError, undefined)
     assert.match(String(waiting.result.content?.[0]?.text), /"status":"running"/u)
@@ -687,7 +689,10 @@ for (const contract of ['nested', 'flat'] as const) {
           assert.equal(request.parent.id, parentId)
           assert.equal(request.parent, parent)
           assert.equal(spec.provider, externalTeamProvider(adapterId))
-          assert.deepEqual(request.agentOptions, adapterId === 'dsh' ? { provider: 'native-plan', model: 'test-model' } : undefined)
+          const externalRoute = contract === 'flat'
+            ? { provider: `codingns-cli-${adapterId}`, model: 'provider-default' }
+            : undefined
+          assert.deepEqual(request.agentOptions, adapterId === 'dsh' ? { provider: 'native-plan', model: 'test-model' } : externalRoute)
           assert.deepEqual(request.prompt, [{ type: 'text', text: 'review the installer' }])
           assert.equal(spec.delivery, 'parent')
           assert.ok(spec.signal instanceof AbortSignal)
@@ -1522,7 +1527,7 @@ test('Non-Antigravity external Agents and DSH native sessions support repeated s
   firstRegistry.setSession(codexParentId, { adapterId: 'codex' })
   firstRegistry.recordDelegatedTargets(codexParentId, [{ adapterId: 'claude-code', modelId: 'claude-sonnet-4-6' }])
   firstRegistry.setSession(commandCodeParentId, { adapterId: 'command-code' })
-  firstRegistry.recordDelegatedTargets(commandCodeParentId, [{ adapterId: 'codex', modelId: 'gpt-5.4' }])
+  firstRegistry.recordDelegatedTargets(commandCodeParentId, [{ adapterId: 'codex', modelId: 'gpt-5.4', effortId: 'high' }])
   firstRegistry.setSession(openCodeParentId, { adapterId: 'opencode' })
   firstRegistry.recordDelegatedTargets(openCodeParentId, [{ adapterId: 'claude-code', modelId: 'claude-sonnet-4-6' }])
   // Persisted child sessions created before restart.
@@ -1536,6 +1541,9 @@ test('Non-Antigravity external Agents and DSH native sessions support repeated s
     settings: { get: () => ({ cliSessions: persisted }), update: async () => undefined } as never,
   })
   const restartedRegistry = new CodingNsCliAdapterRegistry(makeDrivers(), {}, { sessionStore: restartedStore })
+  assert.deepEqual(restartedRegistry.getDelegatedTargets(commandCodeParentId), [
+    { adapterId: 'codex', modelId: 'gpt-5.4', effortId: 'high' },
+  ])
   const started: Array<{ readonly parentId: string; readonly provider: string; readonly prompt: string }> = []
   const sentMessages: Array<{ readonly targetId: string; readonly text: string }> = []
   let childSeq = 0

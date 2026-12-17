@@ -170,6 +170,46 @@ async function collect(driver: AntigravityDriver, input: Record<string, unknown>
   return chunks
 }
 
+test('ACP plan snapshots include native statuses and explicit clearing', async () => {
+  const { driver } = acpDriver({ promptUpdates: [
+    { sessionUpdate: 'plan', entries: [{ content: 'First', status: 'in_progress', priority: 'high' }] },
+    { sessionUpdate: 'plan', entries: [{ content: 'Malformed' }] },
+    { sessionUpdate: 'plan', entries: [] },
+  ] })
+  try {
+    const events = await collect(driver, { permission: { nativeApprovalMode: 'manual' } })
+    assert.deepEqual(events.filter(event => event.type === 'plan-update').map(event => event.items), [
+      [{ content: 'First', status: 'in_progress' }], [],
+    ])
+  } finally { driver.dispose() }
+})
+
+test('Antigravity ACP uses the completed update_steps call and ignores replayed plans', async () => {
+  const steps = [{ title: 'Plan the task', status: 'in_progress' }, { title: 'Check the result', status: 'in_progress' }]
+  const { driver } = acpDriver({
+    loadReplay: [{
+      sessionUpdate: 'tool_call_update', toolCallId: 'old-plan', name: 'update_steps', status: 'completed',
+      rawInput: { steps: [{ title: 'Last turn', status: 'done' }] },
+    }],
+    promptUpdates: [
+      { sessionUpdate: 'tool_call', toolCallId: 'plan-1', name: 'update_steps', status: 'in_progress', rawInput: { steps } },
+      { sessionUpdate: 'tool_call_update', toolCallId: 'plan-1', status: 'completed' },
+      { sessionUpdate: 'tool_call_update', toolCallId: 'plan-2', name: 'update_steps', status: 'completed', rawInput: {
+        steps: steps.map(step => ({ title: step.title, status: 'done' })),
+      } },
+    ],
+  })
+  try {
+    const events = await collect(driver, { providerSessionId: 'agy-acp-session', permission: { nativeApprovalMode: 'manual' } })
+    assert.deepEqual(events.filter(event => event.type === 'plan-update').map(event => event.items), [
+      steps.map(step => ({ content: step.title, status: 'in_progress' })),
+      steps.map(step => ({ content: step.title, status: 'completed' })),
+    ])
+  } finally {
+    driver.dispose()
+  }
+})
+
 function withAttachments<T>(run: (paths: { readonly image: string; readonly note: string; readonly dir: string }) => Promise<T>): Promise<T> {
   const dir = mkdtempSync(join(tmpdir(), 'agy-image-spec-'))
   const image = join(dir, 'shot.png')
@@ -225,6 +265,38 @@ test('Antigravity 图片回合恢复会话用 session/load，并在回合结束�
     assert.equal(requests.some((request) => request.method === 'session/new'), false)
     assert.equal(killed(), 1, 'Agy ACP 带完整 Language Server，不能为图片回合留下常驻进程')
   })
+})
+
+test('Antigravity exposes DSH connectors through ACP for text prompts and resumed sessions', async () => {
+  const { driver, requests } = acpDriver()
+  const runtime = createSubagentBridgeRuntime({ baseUrl: 'http://127.0.0.1:1', token: 'fixture', subagentEnabled: false })
+  const agent = {}
+  const tool = {
+    identity: {}, name: 'mcp__notion__notion-search', server: 'notion', description: 'Search', parameters: {},
+    run: async () => ({ ok: true, text: 'fixture' }),
+  }
+  const sessionId = 'connector-text'
+  setSubagentBridge(runtime)
+  try {
+    runtime.connectors!.bind({ agent: () => agent, list: () => [tool] }, sessionId, 'antigravity', [tool], new AbortController().signal)
+    await collect(driver, { sessionId, prompt: 'Find notes' })
+    await collect(driver, { sessionId, prompt: 'More notes', providerSessionId: 'agy-acp-session' })
+    const opened = requests.filter(request => ['session/new', 'session/load'].includes(request.method))
+    assert.deepEqual(opened.map(request => request.method), ['session/new', 'session/load'])
+    for (const request of opened) {
+      const [server] = request.params.mcpServers
+      assert.equal(server.name, 'codingns')
+      assert.equal(server.env.find(entry => entry.name === 'CODINGNS_CONNECTOR_TOKEN').value, runtime.connectors!.token(sessionId))
+    }
+    const prompts = requests.filter(request => request.method === 'session/prompt')
+    assert.equal(prompts.length, 2)
+    assert.match(prompts[0]!.params.prompt[0].text, /connector_tools.*Find notes/su)
+    assert.match(prompts[1]!.params.prompt[0].text, /connector_call.*More notes/su)
+  } finally {
+    runtime.connectors?.clear()
+    setSubagentBridge(undefined)
+    driver.dispose()
+  }
 })
 
 test('Antigravity keeps ACP delegation enabled within a session after an accepted /delegate while keeping fresh chats disabled', async () => {

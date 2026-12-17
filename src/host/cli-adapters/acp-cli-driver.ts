@@ -1,4 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process'
+import { acpPlanEvent } from './agent-plan.js'
 import type {
   CodingNsAgentEvent,
   CodingNsAgentPermissionResponse,
@@ -14,7 +15,7 @@ import { isWindowsBatchCommand } from './process-utils.js'
 import { detectBinary, emptyCatalog, isRecord, streamRpcRequest, usageChunk } from './rpc-driver-utils.js'
 import { acpToolStatusFields, firstToolText, isToolRecord, serializeToolValue } from './tool-observation.js'
 import { buildAcpPromptBlocks } from './attachment-utils.js'
-import { acpBridgeMcpServers, teamBridgeToken } from '../cli-bridge/injections.js'
+import { acpBridgeMcpServers, connectorToken, teamBridgeToken } from '../cli-bridge/injections.js'
 import { advanceCodingNsSegment, createCodingNsSegmentState, decorateCodingNsSegmentEvent } from './stream-normalizer.js'
 import { reasoningText } from './reasoning-content.js'
 import { ACP_FORM_CLIENT_CAPABILITIES, acpElicitationResponse, readAcpElicitationRequest } from './acp-elicitation.js'
@@ -359,7 +360,8 @@ export class AcpCliDriver implements CodingNsCliDriver {
         const replayedToolCallId = acpUpdateToolCallId(next.value)
         if (replayedToolCallId !== undefined && session.replayedToolCallIds.has(replayedToolCallId)) continue
         followup?.observe(next.value)
-        const rawChunk = acpMessageToChunk(next.value, input.signal?.aborted ?? false, this.readQuestionRequest, session.autoResolvedPermissions, this.permissionOptions)
+        const rawChunk = acpPlanEvent(next.value, providerSessionId)
+          ?? acpMessageToChunk(next.value, input.signal?.aborted ?? false, this.readQuestionRequest, session.autoResolvedPermissions, this.permissionOptions)
         const enrichedChunk = rawChunk?.type === 'usage' ? this.enrichUsage?.(rawChunk, input) ?? rawChunk : rawChunk
         const chunk = enrichedChunk === null ? null : decorateCodingNsSegmentEvent(enrichedChunk, input, segmentState, this.descriptor.id)
         if (chunk === null) continue
@@ -538,7 +540,7 @@ export class AcpCliDriver implements CodingNsCliDriver {
   }
 
   private async getSession(input: CodingNsCliTurnInput, command: string, args: readonly string[]): Promise<AcpSession> {
-    const argsKey = JSON.stringify(args)
+    const argsKey = JSON.stringify([args, connectorToken(input.sessionId)])
     const previous = this.sessions.get(input.sessionId)
     const teamToken = teamBridgeToken(input.sessionId)
     if (previous !== undefined && previous.cwd === input.cwd && previous.argsKey === argsKey && previous.teamToken === teamToken && !previous.rpc.isClosed) {

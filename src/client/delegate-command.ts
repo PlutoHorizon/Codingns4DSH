@@ -16,20 +16,51 @@ import { debugInfo, debugWarn } from '../shared/debug.js'
 import { encodeDelegationCarrier, encodeRoleDelegationCarrier } from '../shared/delegation-carrier.js'
 import { refreshAgentRoles } from './roles/store.js'
 import { createMagpieModelTagNode } from './magpie-model-tag.js'
+import { ensureDelegatePopupStyle } from './delegate-popup-styles.js'
+import { agentHostIdForSession } from './agent-host-catalog.js'
 import { bareSlashSpanAtCaret } from './command-token.js'
 
 const DELEGATE_REFERENCE_SOURCE = 'codingns-delegate'
 const delegateReferenceLabels = new Map<string, string>()
-interface DelegateReferenceSelection {
-  readonly adapterId: string
-  readonly label: string
-  readonly modelId?: string
-}
-const delegateReferenceSelections = new Map<string, DelegateReferenceSelection>()
+const delegateAdapterLabels = new Map<string, string>()
 
-function delegateReferenceKey(adapterId: string, modelId?: string): string {
-  return modelId?.trim() ? `${adapterId}\u0000${modelId.trim()}` : adapterId
+interface ModelRow {
+  readonly id: string
+  readonly label: string
+  readonly efforts: readonly { id: string; label: string }[]
+  readonly detail?: string
+  readonly magpie?: boolean
+  readonly magpieProviderId?: string
 }
+
+function lastSelectionKey(sessionId: string, adapterId: string): string {
+  return `codingns.delegate.last:${agentHostIdForSession(sessionId)}:${adapterId}`
+}
+
+function lastSelection(sessionId: string, adapterId: string, models: readonly ModelRow[]) {
+  try {
+    const saved = window.localStorage.getItem(lastSelectionKey(sessionId, adapterId))
+    if (!saved) return
+    const [modelId, effortId] = JSON.parse(saved)
+    const model = models.find(item => item.id === modelId)
+    const effort = model?.efforts.find(item => item.id === effortId)
+    if (model && (effort || (!effortId && !model.efforts.length))) return { model, effort }
+  } catch {
+    // Local storage may be disabled or contain an unreadable preference.
+    return undefined
+  }
+}
+
+type AgentRoleList = Awaited<ReturnType<typeof refreshAgentRoles>>['roles']
+
+/** 适配器列表一次加载拿到的全部数据：能力诊断、适配器目录和自定义角色。 */
+interface AdapterListData {
+  readonly capability: DelegateCapability
+  readonly catalog: readonly CodingNsCliAdapterDescriptor[]
+  readonly roles: AgentRoleList
+}
+
+type OpenDelegateModels = (sessionId: string, adapter: SelectOption, span: TokenSpan) => boolean
 
 interface TokenSpan {
   readonly start: number
@@ -95,9 +126,11 @@ interface SelectOption {
   readonly label: string
   readonly detail?: string
   readonly badge?: string
+  readonly supportsEffort?: boolean
 }
 
 interface DelegateCapability {
+  readonly supportsEffort?: boolean
   readonly supported: boolean
   readonly code: string
   readonly message: string
@@ -181,7 +214,7 @@ function registerDelegateCommandIn(ctx: Context, options: RegisterDelegateComman
   }
   const t = options.locale.bind('codingns')
   try {
-    registerDelegateReferenceCodec(ctx, options)
+    const openModels = registerDelegateReferenceCodec(ctx, options)
     // 注册必须由本作用域的 effect 持有：commandUi.register 的 disposer 只在显式
     // 调用时才移除命令，effect 保证停用时一定会调用它。
     ctx.effect(() => commandUi.register({
@@ -217,7 +250,7 @@ function registerDelegateCommandIn(ctx: Context, options: RegisterDelegateComman
             const fullCatalog = adapterCatalogWithDsh(catalog, options.dshVersion)
             const list = [
               ...delegateRoleOptions(rolesState.roles, fullCatalog),
-              ...delegateAdapterOptions(fullCatalog),
+              ...delegateAdapterOptions(fullCatalog).map(item => ({ ...item, supportsEffort: capability.supportsEffort === true })),
             ]
             setDelegatePopupOptions(list)
             return list
@@ -240,6 +273,10 @@ function registerDelegateCommandIn(ctx: Context, options: RegisterDelegateComman
             : delegateCommandSpan(draft, snapshot.draftRev, selection)
               ?? bareSlashSpanAtCaret(draft, snapshot.draftRev, selection)
               ?? (selection === undefined ? undefined : { ...selection, draftRev: snapshot.draftRev })
+          if (!option.id.startsWith('role:')) {
+            const token = span ?? { start: draft.length, end: draft.length, draftRev: snapshot.draftRev ?? 0 }
+            if (openModels(session.sessionId, option, token)) return
+          }
           const inserted = span !== undefined && input.insertReference?.({
             source: DELEGATE_REFERENCE_SOURCE,
             ref: option.id,
@@ -300,7 +337,8 @@ function delegateCommandSpan(
  * inputTriggers 登记 codec，是因为 DSH 在提交 ReferenceChip 时按 source 查找
  * 序列化器；候选列表固定为空，并隐藏分组标题，因此不会产生可见的 `@` 菜单项。
  */
-function registerDelegateReferenceCodec(ctx: Context, options: RegisterDelegateCommandOptions): void {
+function registerDelegateReferenceCodec(ctx: Context, options: RegisterDelegateCommandOptions): OpenDelegateModels {
+  let openModels: OpenDelegateModels | undefined
   const inputTriggers = readService<InputTriggersService>(ctx, 'inputTriggers')
   const source: InputTriggerSource = {
     trigger: '@',
@@ -311,8 +349,7 @@ function registerDelegateReferenceCodec(ctx: Context, options: RegisterDelegateC
     },
     onPick(pick) {
       const ref = pick.candidate.value ?? pick.candidate.name
-      const selection = delegateReferenceSelections.get(ref)
-      const label = pick.candidate.label?.trim() || selection?.label || delegateReferenceLabels.get(ref) || ref
+      const label = pick.candidate.label?.trim() || delegateReferenceLabels.get(ref) || ref
       delegateReferenceLabels.set(ref, label)
       return { insert: { source: DELEGATE_REFERENCE_SOURCE, ref, label, appearance: 'session', clipboardText: `@${label}` } }
     },
@@ -326,10 +363,9 @@ function registerDelegateReferenceCodec(ctx: Context, options: RegisterDelegateC
           const label = delegateReferenceLabels.get(ref) || slug
           return encodeRoleDelegationCarrier(slug, label)
         }
-        const selection = delegateReferenceSelections.get(ref)
-        const adapterId = selection?.adapterId || ref.split('\u0000', 1)[0] || ref
-        const label = selection?.label || delegateReferenceLabels.get(ref) || adapterId
-        return encodeDelegationCarrier(adapterId, label, selection?.modelId)
+        const [adapterId = ref, modelId, effortId] = ref.split('\u0000')
+        const label = delegateAdapterLabels.get(adapterId) || delegateReferenceLabels.get(adapterId) || adapterId
+        return encodeDelegationCarrier(adapterId, label, modelId, effortId)
       },
     },
   }
@@ -337,18 +373,21 @@ function registerDelegateReferenceCodec(ctx: Context, options: RegisterDelegateC
     ctx.effect(() => {
       // 自定义 `#` 入口不依赖 inputTriggers。移动端服务装配顺序可能是
       // commandUi 先就绪、inputTriggers 后就绪；不能因为一次性探测失败而丢掉核心入口。
-      const disposeHashShortcut = registerDelegateHashShortcut(ctx, options)
+      const shortcut = registerDelegateHashShortcut(ctx, options)
+      openModels = shortcut.openModels
       const disposeSource = inputTriggers !== undefined && typeof inputTriggers.registerSource === 'function'
         ? inputTriggers.registerSource(source)
         : undefined
       return () => {
-        disposeHashShortcut()
+        openModels = undefined
+        shortcut.dispose()
         disposeSource?.()
       }
     }, 'codingns4dsh: delegate reference source')
   } catch (error) {
     debugWarn('codingns4dsh: Agent 引用源注册失败', { error: error instanceof Error ? error.message : String(error) })
   }
+  return (...args) => openModels?.(...args) ?? false
 }
 
 /**
@@ -359,20 +398,26 @@ function registerDelegateReferenceCodec(ctx: Context, options: RegisterDelegateC
  * `#` 触发适配器列表，点击适配器后立即请求它的模型目录，点击模型时才写入结构化
  * ReferenceChip。草稿里不会留下“已选择，请继续输入”的持久提示。
  */
-function registerDelegateHashShortcut(ctx: Context, options: RegisterDelegateCommandOptions): () => void {
-  if (typeof document === 'undefined' || typeof window === 'undefined') return () => undefined
+function registerDelegateHashShortcut(ctx: Context, options: RegisterDelegateCommandOptions): { openModels: OpenDelegateModels; dispose: () => void } {
+  if (typeof document === 'undefined' || typeof window === 'undefined') return { openModels: () => false, dispose: () => undefined }
   const t = options.locale.bind('codingns')
   let popup: HTMLElement | undefined
   let popupSessionId = ''
   let popupMode: 'adapter' | 'model' = 'adapter'
-  let popupAdapter: DelegateAdapterOption | undefined
+  let popupAdapter: SelectOption | undefined
   let popupOptions: readonly DelegateAdapterOption[] = []
-  let popupModels: readonly { id: string; label: string; detail?: string; magpie?: boolean; magpieProviderId?: string }[] = []
+  let popupModels: readonly ModelRow[] = []
+  let slashDraft: string | undefined
   let popupEditor: HTMLElement | undefined
   let popupToken: { start: number; end: number; draftRev: number } | undefined
   let popupQuery = ''
   let popupRequestId = 0
   let popupCatalogRequest: AbortController | undefined
+  // 适配器列表缓存：再次打开 `#` 时先显示上次结果，后台再刷新，不用每次从空白等起。
+  const adapterListCache = new Map<string, { readonly data: AdapterListData; readonly at: number }>()
+  const adapterPrefetches = new Map<string, Promise<void>>()
+  let adapterLoad: { readonly sessionId: string; readonly requestId: number } | undefined
+  let adapterShownFor: string | undefined
   let refreshTimer: ReturnType<typeof setTimeout> | undefined
 
   const cancelRefresh = (): void => {
@@ -391,9 +436,12 @@ function registerDelegateHashShortcut(ctx: Context, options: RegisterDelegateCom
     popupToken = undefined
     popupAdapter = undefined
     popupOptions = []
+    slashDraft = undefined
     popupModels = []
     popupMode = 'adapter'
     popupQuery = ''
+    adapterLoad = undefined
+    adapterShownFor = undefined
   }
 
   const position = (): void => {
@@ -404,7 +452,8 @@ function registerDelegateHashShortcut(ctx: Context, options: RegisterDelegateCom
     const viewportTop = viewport?.offsetTop ?? 0
     const viewportWidth = viewport?.width ?? window.innerWidth
     const viewportHeight = viewport?.height ?? window.innerHeight
-    const popupWidth = Math.min(340, Math.max(220, rect.width))
+    const popupWidth = Math.min(340, Math.max(220, rect.width), viewportWidth - 16)
+    popup.style.maxHeight = `${Math.min(420, viewportHeight - 24)}px`
     const gap = 6
     const minEdge = 8
     const below = rect.bottom + gap
@@ -434,45 +483,112 @@ function registerDelegateHashShortcut(ctx: Context, options: RegisterDelegateCom
     popup = document.createElement('div')
     popup.setAttribute('data-codingns-delegate-hash-popup', '')
     popup.setAttribute('role', 'listbox')
+    popup.className = 'codingns-dlg-popup'
+    ensureDelegatePopupStyle(document)
+    // 外观由样式表负责；这里只留定位和滚动，它们和弹层怎么摆放有关，不属于样式。
     Object.assign(popup.style, {
-      position: 'fixed', zIndex: '2147483647', maxWidth: 'min(360px, calc(100vw - 16px))', maxHeight: 'min(420px, calc(100vh - 24px))', overflowX: 'hidden', overflowY: 'auto', boxSizing: 'border-box',
-      padding: '6px', border: '1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.35))', borderRadius: '10px',
-      background: 'var(--dsw-alias-bg-layer-3,#242526)', color: 'var(--dsw-alias-label-primary,#f5f5f5)',
-      boxShadow: '0 10px 30px rgba(0,0,0,.28)', font: '13px var(--dsw-font,system-ui,sans-serif)',
+      position: 'fixed', zIndex: '2147483647', maxWidth: 'min(360px, calc(100vw - 16px))', maxHeight: 'min(420px, calc(100vh - 24px))', overflowX: 'hidden', overflowY: 'auto',
     })
     document.body.append(popup)
     position()
     return popup
   }
 
-  const render = (title: string, rows: readonly { id: string; label: string; detail?: string; description?: string; iconId?: string; iconUrl?: string; magpie?: boolean; magpieProviderId?: string; onClick: () => void }[], showEmpty = true): void => {
+  const render = (title: string, rows: readonly { id: string; label: string; detail?: string; description?: string; iconId?: string; iconUrl?: string; magpie?: boolean; magpieProviderId?: string; efforts?: ModelRow['efforts']; onClick?: () => void }[], showEmpty = true): void => {
     if (popup === undefined) return
     popup.replaceChildren()
+    const top = document.createElement('div')
+    top.className = 'codingns-dlg-top'
     const heading = document.createElement('div')
-    heading.textContent = title
-    Object.assign(heading.style, { padding: '5px 8px 7px', color: 'var(--dsw-alias-label-secondary,#a9adb5)', fontSize: '12px', fontWeight: '600' })
-    popup.append(heading)
+    heading.className = 'codingns-dlg-head'
+    const caption = document.createElement('span')
+    caption.className = 'codingns-dlg-title'
+    caption.textContent = title
+    caption.title = title
+    heading.append(caption)
+    top.append(heading)
+    popup.append(top)
+    // 当前选中过的模型和思考强度，用来在列表里标出「上次用的是哪一档」。
+    const recent = popupMode === 'model' && popupAdapter ? lastSelection(popupSessionId, popupAdapter.id, popupModels) : undefined
+    if (popupMode === 'model' && popupAdapter) {
+      const back = document.createElement('button')
+      back.type = 'button'
+      back.className = 'codingns-dlg-back'
+      back.title = t('delegate.backToAgents')
+      back.setAttribute('aria-label', back.title)
+      const arrow = document.createElement('span')
+      arrow.className = 'codingns-dlg-back-icon'
+      arrow.setAttribute('aria-hidden', 'true')
+      back.append(arrow)
+      heading.setAttribute('data-back', 'true')
+      heading.insertBefore(back, caption)
+      back.addEventListener('click', () => {
+        if (popup) showAdapters(popup, popupSessionId, '')
+      })
+      if (recent && rows.includes(recent.model)) {
+        const shortcut = document.createElement('button')
+        shortcut.type = 'button'
+        shortcut.className = 'codingns-dlg-recent'
+        shortcut.setAttribute('data-codingns-delegate-recent', '')
+        shortcut.dataset.modelSearch = `${recent.model.id} ${recent.model.label}`.toLowerCase()
+        const prefix = document.createElement('span')
+        prefix.className = 'codingns-dlg-recent-label'
+        prefix.textContent = t('delegate.lastSelection')
+        const value = document.createElement('strong')
+        value.textContent = [recent.model.label, recent.effort?.label].filter(Boolean).join(' · ')
+        shortcut.append(prefix, value)
+        shortcut.addEventListener('click', () => selectModel(recent.model, recent.effort))
+        popup.append(shortcut)
+      }
+      if (popupModels.length > 5) {
+        const search = document.createElement('input')
+        search.type = 'search'
+        search.className = 'codingns-dlg-search'
+        search.placeholder = t('cli.modelSearch')
+        search.setAttribute('aria-label', search.placeholder)
+        const empty = document.createElement('div')
+        empty.className = 'codingns-dlg-empty'
+        empty.textContent = t('cli.modelSearchEmpty')
+        empty.hidden = true
+        search.addEventListener('input', () => {
+          const query = search.value.trim().toLowerCase()
+          let matches = 0
+          for (const item of popup?.querySelectorAll<HTMLElement>('[data-model-search]') ?? []) {
+            item.hidden = !item.dataset.modelSearch?.includes(query)
+            if (!item.hidden) matches++
+          }
+          empty.hidden = matches > 0
+          position()
+        })
+        top.append(search)
+        popup.append(empty)
+      }
+    }
     if (rows.length === 0 && showEmpty) {
       const empty = document.createElement('div')
+      empty.className = 'codingns-dlg-empty'
       empty.textContent = t('delegate.popupNoResults')
-      Object.assign(empty.style, { padding: '8px', color: 'var(--dsw-alias-label-secondary,#a9adb5)' })
       popup.append(empty)
       position()
       return
     }
     for (const row of rows) {
-      const button = document.createElement('button')
-      button.type = 'button'
-      button.setAttribute('role', 'option')
+      const onClick = row.efforts?.length === 0 ? () => selectModel(row) : row.onClick
+      const button = document.createElement(onClick ? 'button' : 'div')
+      if (onClick) {
+        button.setAttribute('type', 'button')
+        button.setAttribute('role', 'option')
+      }
       button.dataset.value = row.id
+      button.className = 'codingns-dlg-item'
+      if (!onClick) button.setAttribute('data-static', 'true')
       const descriptionText = row.description?.replace(/\s+/gu, ' ').trim()
       const hasDescription = descriptionText !== undefined && descriptionText !== ''
+      // 只保留决定行内排布的样式；圆角、内边距、悬停底色都在样式表里。
       Object.assign(button.style, hasDescription
-        ? { display: 'flex', flexDirection: 'column', alignItems: 'stretch', width: '100%', minWidth: '0', boxSizing: 'border-box', gap: '3px', padding: '8px', border: '0', borderRadius: '7px', background: 'transparent', color: 'inherit', textAlign: 'left', cursor: 'pointer', overflow: 'hidden' }
-        : { display: 'flex', width: '100%', minWidth: '0', boxSizing: 'border-box', gap: '8px', alignItems: 'center', padding: '8px', border: '0', borderRadius: '7px', background: 'transparent', color: 'inherit', textAlign: 'left', cursor: 'pointer' })
-      button.addEventListener('mouseenter', () => { button.style.background = 'var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.16))' })
-      button.addEventListener('mouseleave', () => { button.style.background = 'transparent' })
-      button.addEventListener('click', row.onClick)
+        ? { display: 'flex', flexDirection: 'column', alignItems: 'stretch', width: '100%', minWidth: '0', gap: '2px', overflow: 'hidden' }
+        : { display: 'flex', width: '100%', minWidth: '0', gap: '8px', alignItems: 'center' })
+      if (onClick) button.addEventListener('click', onClick)
       const header = hasDescription ? document.createElement('span') : button
       if (hasDescription) {
         Object.assign(header.style, { display: 'flex', width: '100%', minWidth: '0', gap: '8px', alignItems: 'center' })
@@ -500,33 +616,86 @@ function registerDelegateHashShortcut(ctx: Context, options: RegisterDelegateCom
         description.textContent = descriptionText
         description.setAttribute('data-codingns-delegate-role-description', '')
         description.setAttribute('title', descriptionText)
-        Object.assign(description.style, { display: 'block', width: '100%', maxWidth: '100%', minWidth: '0', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'var(--dsw-alias-label-secondary,#a9adb5)', fontSize: '12px', lineHeight: '1.35' })
+        description.className = 'codingns-dlg-desc'
+        Object.assign(description.style, { display: 'block', width: '100%', maxWidth: '100%', minWidth: '0', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' })
         button.append(description)
       } else if (row.detail) {
         const detail = document.createElement('span')
         detail.textContent = row.detail
-        Object.assign(detail.style, { flex: '0 1 auto', minWidth: '0', maxWidth: '45%', overflowWrap: 'anywhere', color: 'var(--dsw-alias-label-secondary,#a9adb5)', fontSize: '12px' })
+        detail.className = 'codingns-dlg-detail'
         button.append(detail)
       }
-      popup.append(button)
+      const container: HTMLElement = row.efforts ? document.createElement('div') : popup
+      if (container !== popup) {
+        container.className = 'codingns-dlg-model'
+        container.dataset.modelSearch = `${row.id} ${row.label}`.toLowerCase()
+        popup.append(container)
+      }
+      container.append(button)
+      if (row.efforts?.length) {
+        const levels = document.createElement('div')
+        levels.className = 'codingns-dlg-levels'
+        levels.setAttribute('role', 'group')
+        levels.setAttribute('aria-label', row.label)
+        for (const effort of row.efforts) {
+          const choice = document.createElement('button')
+          choice.type = 'button'
+          choice.className = 'codingns-dlg-level'
+          choice.textContent = effort.label
+          choice.setAttribute('aria-label', `${row.label} · ${effort.label}`)
+          if (recent?.model.id === row.id && recent.effort?.id === effort.id) choice.setAttribute('data-selected', 'true')
+          choice.addEventListener('click', () => selectModel(row, effort))
+          levels.append(choice)
+        }
+        container.append(levels)
+      }
     }
     position()
   }
 
-  const selectModel = (model: { id: string; label: string; detail?: string }): void => {
+  // DSH may remove the slash command after onSelect, leaving whitespace at the insertion point.
+  const syncSlashToken = (snapshot: { draft: string; draftRev?: number }): void => {
+    if (slashDraft === undefined || !popupToken) return
+    const before = slashDraft.slice(0, popupToken.start).trimEnd()
+    const after = slashDraft.slice(popupToken.start).trimStart()
+    const end = snapshot.draft.length - after.length
+    if (end < before.length || !snapshot.draft.startsWith(before) || !snapshot.draft.endsWith(after)) return
+    if (snapshot.draft.slice(before.length, end).trim()) return
+    const start = Math.min(popupToken.start, end)
+    popupToken = { start, end: start, draftRev: snapshot.draftRev ?? 0 }
+  }
+
+  const selectModel = (model: { id: string; label: string }, effort?: { id: string; label: string }): void => {
     const input = readSessionInput(ctx, popupSessionId)
-    const token = popupToken
     const adapter = popupAdapter
-    if (input === undefined || token === undefined || adapter === undefined) return
-    const ref = delegateReferenceKey(adapter.id, model.id)
-    delegateReferenceSelections.set(ref, { adapterId: adapter.id, label: adapter.label, modelId: model.id })
-    delegateReferenceLabels.set(ref, adapter.label)
-    const inserted = input.insertReference?.({ source: DELEGATE_REFERENCE_SOURCE, ref, label: adapter.label, appearance: 'session', clipboardText: `@${adapter.label}` }, token) === true
+    if (!input || !adapter) return
+    const snapshot = input.state.getSnapshot()
+    syncSlashToken(snapshot)
+    const token = popupToken
+    if (!token) return
+    if (snapshot.draftRev !== undefined && snapshot.draftRev !== token.draftRev) {
+      input.notify('info', t('delegate.draftChanged'))
+      close()
+      return
+    }
+    const ref = [adapter.id, model.id, effort?.id].filter(Boolean).join('\u0000')
+    const label = [adapter.label, model.label, effort?.label].filter(Boolean).join(' · ')
+    delegateAdapterLabels.set(adapter.id, adapter.label)
+    delegateReferenceLabels.set(ref, label)
+    const inserted = input.insertReference?.({ source: DELEGATE_REFERENCE_SOURCE, ref, label, appearance: 'session', clipboardText: `@${label}` }, token) === true
     if (!inserted) {
-      const snapshot = input.state.getSnapshot()
       const draft = snapshot.draft ?? ''
-      const replacement = encodeDelegationCarrier(adapter.id, adapter.label, model.id)
-      input.setDraft?.(`${draft.slice(0, token.start)}${replacement}${draft.slice(token.end)}`)
+      const replacement = encodeDelegationCarrier(adapter.id, adapter.label, model.id, effort?.id)
+      if (!input.setDraft) {
+        input.notify('error', t('delegate.draftUnsupported'))
+        return
+      }
+      input.setDraft(`${draft.slice(0, token.start)}${replacement}${draft.slice(token.end)}`)
+    }
+    try {
+      window.localStorage.setItem(lastSelectionKey(popupSessionId, adapter.id), JSON.stringify([model.id, effort?.id]))
+    } catch {
+      // The draft remains usable when browser storage is unavailable.
     }
     close()
   }
@@ -534,41 +703,59 @@ function registerDelegateHashShortcut(ctx: Context, options: RegisterDelegateCom
   const renderModelCatalog = (catalog: CodingNsCliModelCatalog, query = popupQuery): void => {
     const adapter = popupAdapter
     if (popup === undefined || popupMode !== 'model' || adapter === undefined) return
-    popupModels = catalog.groups.flatMap((group) => group.models.map((model) => {
-      const efforts = model.efforts.map((effort) => model.effortLabels?.[effort] ?? effort)
-      const effortsLabel = efforts.length === 0 ? undefined : t('cli.thinkingLevel', { value: efforts.join(t('common.listSeparator')) })
-      const details = [model.description, effortsLabel].filter((value): value is string => value !== undefined && value.trim() !== '')
+    popupModels = catalog.groups.flatMap((group) => group.models.filter(model => model.id.trim()).map((model) => {
+      const efforts = (adapter.supportsEffort ? model.efforts ?? [] : []).filter(id => id.trim() && id !== 'default').map(id => ({ id, label: model.effortLabels?.[id] ?? id }))
       return {
         id: adapter.id === 'dsh' ? `${group.id}/${model.id}` : model.id,
         label: adapter.id === 'dsh' ? `${model.name || model.id} · ${group.name.trim() || group.id}` : model.name || model.id,
-        ...(details.length === 0 ? {} : { detail: details.join(' · ') }),
+        efforts,
+        ...(efforts.length === 0 ? { detail: t(adapter.supportsEffort ? 'delegate.noEffort' : 'delegate.legacyHost') } : {}),
         ...(model.source === 'magpie' ? { magpie: true } : {}),
         ...(model.magpieProviderId === undefined ? {} : { magpieProviderId: model.magpieProviderId }),
       }
     }))
     render(t('delegate.selectModel', { name: adapter.label }), popupModels
-      .filter((model) => query === '' || model.id.toLowerCase().includes(query) || model.label.toLowerCase().includes(query))
-      .map((model) => ({ ...model, onClick: () => selectModel(model) })))
+      .filter((model) => query === '' || model.id.toLowerCase().includes(query) || model.label.toLowerCase().includes(query)))
   }
 
-  const selectAdapter = async (adapter: DelegateAdapterOption): Promise<void> => {
+  const selectAdapter = async (adapter: SelectOption): Promise<void> => {
     // 选择适配器后进入模型目录，取消触发 `#` 时为确保快照发布而安排的旧重试，
     // 避免它把已加载的模型列表重新按旧 token 过滤为空。
     cancelRefresh()
     popupAdapter = adapter
+    if (popup) popup.scrollTop = 0
+    popupModels = []
     popupMode = 'model'
     popupQuery = ''
     const requestId = ++popupRequestId
     const sessionId = popupSessionId
-    render(t('delegate.selectModel', { name: adapter.label }), [{ id: 'loading', label: t('delegate.loadingModels'), onClick: () => undefined }])
+    render(t('delegate.selectModel', { name: adapter.label }), [{ id: 'loading', label: t('delegate.loadingModels') }])
     try {
       const catalog = await loadModelCatalog(options.rpc, adapter.id, sessionId)
       if (popup === undefined || popupMode !== 'model' || popupRequestId !== requestId || popupSessionId !== sessionId || popupAdapter?.id !== adapter.id) return
       renderModelCatalog(catalog, '')
     } catch (error) {
       if (popup === undefined || popupMode !== 'model' || popupRequestId !== requestId || popupSessionId !== sessionId || popupAdapter?.id !== adapter.id) return
-      render(t('delegate.selectModel', { name: adapter.label }), [{ id: 'error', label: error instanceof Error ? error.message : t('delegate.modelCatalogFailed'), onClick: () => undefined }])
+      render(t('delegate.selectModel', { name: adapter.label }), [{ id: 'error', label: error instanceof Error ? error.message : t('delegate.modelCatalogFailed') }])
     }
+  }
+
+  const openModels: OpenDelegateModels = (sessionId, adapter, token) => {
+    const roots = [...document.querySelectorAll('[data-conversation-session]')]
+    const root = roots.find(node => node.getAttribute('data-conversation-session') === sessionId) ?? singleComposerRoot(roots)
+    if (!(root instanceof HTMLElement)) return false
+    const editor = root.querySelector('[contenteditable="true"], textarea, [role="textbox"], [data-composer-input="true"]')
+    ensurePopup(editor instanceof HTMLElement ? editor : root, sessionId)
+    const draft = readSessionInput(ctx, sessionId)?.state.getSnapshot().draft ?? ''
+    slashDraft = draft.slice(0, token.start) + draft.slice(token.end)
+    popupToken = token
+    void selectAdapter(adapter)
+    return true
+  }
+
+  const singleComposerRoot = (roots: Element[]): Element | undefined => {
+    const candidates = roots.filter(root => root.querySelector('[contenteditable="true"], textarea, input, [role="textbox"], [data-composer-input="true"]') !== null)
+    return candidates.length === 1 ? candidates[0] : undefined
   }
 
   const sessionIdFor = (element: Element | null): string | undefined => {
@@ -578,12 +765,11 @@ function registerDelegateHashShortcut(ctx: Context, options: RegisterDelegateCom
     // 当前页面只有一个可见会话时，按 Composer 反查对应根节点即可继续使用 scoped input。
     const editor = element?.closest('[contenteditable="true"], textarea, input, [role="textbox"], [data-composer-input="true"]')
     if (editor === null || editor === undefined) return undefined
-    const candidates = [...document.querySelectorAll('[data-conversation-session]')]
-      .filter((root) => root.querySelector('[contenteditable="true"], textarea, input, [role="textbox"], [data-composer-input="true"]') !== null)
-    return candidates.length === 1 ? candidates[0]?.getAttribute('data-conversation-session')?.trim() : undefined
+    return singleComposerRoot([...document.querySelectorAll('[data-conversation-session]')])?.getAttribute('data-conversation-session')?.trim()
   }
 
   const refresh = (target: EventTarget | null): void => {
+    if (target instanceof HTMLElement && target.closest('[data-codingns-delegate-hash-popup]')) return
     const element = target instanceof Element ? target : target instanceof Node ? target.parentElement : null
     const editor = element?.closest('[contenteditable="true"], textarea, input, [role="textbox"], [data-composer-input="true"]')
     const sessionId = sessionIdFor(element)
@@ -591,6 +777,12 @@ function registerDelegateHashShortcut(ctx: Context, options: RegisterDelegateCom
     const input = readSessionInput(ctx, sessionId)
     if (input === undefined) return
     const snapshot = input.state.getSnapshot()
+    // DSH closes its slash menu and restores composer focus after onSelect.
+    // The native command removal can publish a newer revision during that handoff.
+    if (slashDraft !== undefined && sessionId === popupSessionId && popupToken) {
+      syncSlashToken(snapshot)
+      if (popupToken.draftRev === snapshot.draftRev) return
+    }
     if (snapshot.phase !== undefined && snapshot.phase !== 'plain') { close(); return }
     const snapshotDraft = snapshot.draft ?? ''
     const selection = input.caretSpan?.()
@@ -608,79 +800,150 @@ function registerDelegateHashShortcut(ctx: Context, options: RegisterDelegateCom
     const query = token.query.trim().toLowerCase()
     popupQuery = query
     if (popupMode === 'model' && popupAdapter !== undefined) {
-      render(t('delegate.selectModel', { name: popupAdapter.label }), popupModels.filter((model) => query === '' || model.id.toLowerCase().includes(query) || model.label.toLowerCase().includes(query)).map((model) => ({ ...model, onClick: () => selectModel(model) })))
+      render(t('delegate.selectModel', { name: popupAdapter.label }), popupModels.filter((model) => query === '' || model.id.toLowerCase().includes(query) || model.label.toLowerCase().includes(query)))
       return
     }
+    // 同一次打开期间继续输入，只在本地筛选已加载的列表，不重发请求。
+    showAdapters(root, sessionId, query, adapterShownFor !== sessionId)
+  }
+
+  /**
+   * 读取适配器列表。
+   *
+   * 已知这台 Host 支持委派（缓存里有成功结果）时，三个请求同时发出；第一次加载先问能力诊断，
+   * 不支持就不再去查目录和角色，避免对不支持的 Host 做无用请求。
+   */
+  const loadAdapterList = async (sessionId: string, signal: AbortSignal): Promise<AdapterListData> => {
+    const loadCatalog = (): Promise<readonly CodingNsCliAdapterDescriptor[]> =>
+      callCliRpc<readonly CodingNsCliAdapterDescriptor[]>(options.rpc, 'catalog', { sessionId }, signal)
+    // 角色读取失败只是没有角色，不拖累适配器；放进 Promise 链里，同步抛错也按失败处理。
+    const loadRoles = (): Promise<{ readonly roles: AgentRoleList }> =>
+      Promise.resolve().then(() => refreshAgentRoles(options.rpc, { locale: options.locale.getSnapshot().active, signal })).catch(() => ({ roles: [] as AgentRoleList }))
+    const capability = callCliRpc<DelegateCapability>(options.rpc, 'delegate/capability', { sessionId }, signal)
+    const known = adapterListCache.get(sessionId)?.data.capability.supported === true
+    const early = known ? { catalog: loadCatalog(), roles: loadRoles() } : undefined
+    // 能力诊断失败或不再支持时，提前发出的请求不会被用到，避免它们的拒绝变成未处理异常。
+    void early?.catalog.catch(() => undefined)
+    const resolvedCapability = await capability
+    if (!resolvedCapability.supported) return { capability: resolvedCapability, catalog: [], roles: [] }
+    const pending = early ?? { catalog: loadCatalog(), roles: loadRoles() }
+    const [resolvedCatalog, resolvedRoles] = await Promise.all([pending.catalog, pending.roles])
+    return { capability: resolvedCapability, catalog: resolvedCatalog, roles: resolvedRoles.roles }
+  }
+
+  const renderAdapterList = (data: AdapterListData): void => {
+    const { capability } = data
+    if (!capability.supported) {
+      render(capability.message, [], false)
+      return
+    }
+    const query = popupQuery
+    const fullCatalog = adapterCatalogWithDsh(data.catalog, options.dshVersion)
+    const roleOptions = delegateRoleOptions(data.roles, fullCatalog)
+    const adapterOptions = delegateAdapterOptions(fullCatalog)
+    popupOptions = [...roleOptions, ...adapterOptions]
+    setDelegatePopupOptions(popupOptions)
+    const selectRole = (item: DelegateAdapterOption): void => {
+      const input = readSessionInput(ctx, popupSessionId)
+      const token = popupToken
+      if (input === undefined || token === undefined || item.roleSlug === undefined) return
+      delegateReferenceLabels.set(item.id, item.label)
+      const inserted = input.insertReference?.({
+        source: DELEGATE_REFERENCE_SOURCE,
+        ref: item.id,
+        label: item.label,
+        appearance: 'session',
+        clipboardText: `@${item.label}`,
+      }, token) === true
+      if (!inserted) {
+        const snapshot = input.state.getSnapshot()
+        const draft = snapshot.draft ?? ''
+        const replacement = encodeRoleDelegationCarrier(item.roleSlug, item.label)
+        input.setDraft?.(`${draft.slice(0, token.start)}${replacement}${draft.slice(token.end)}`)
+      }
+      close()
+    }
+    const rows = popupOptions
+      .filter((item) => query === '' || item.id.toLowerCase().includes(query) || item.label.toLowerCase().includes(query) || (item.detail?.toLowerCase().includes(query) ?? false))
+      .map((item) => {
+        const row: { id: string; label: string; detail?: string; description?: string; iconId?: string; iconUrl?: string; onClick: () => void } = {
+          id: item.id,
+          label: item.label,
+          ...(item.avatarUrl !== undefined ? { iconUrl: item.avatarUrl } : { iconId: item.id }),
+          onClick: () => {
+            if (item.roleSlug !== undefined) selectRole(item)
+            else void selectAdapter({ ...item, supportsEffort: capability.supportsEffort === true })
+          },
+        }
+        if (item.detail !== undefined) {
+          if (item.roleSlug !== undefined) row.description = item.detail
+          else row.detail = item.detail
+        }
+        return row
+      })
+    render(t('delegate.selectAdapter'), rows)
+  }
+
+  /**
+   * 显示适配器列表。
+   *
+   * `revalidate` 为 true 表示刚打开或从模型页返回，需要在后台重新拉一次；输入过滤词只在本地筛选，
+   * 不再重发请求。同一轮加载还在进行时直接复用，不再中止重来。
+   */
+  const showAdapters = (root: HTMLElement, sessionId: string, query: string, revalidate = true): void => {
+    popupModels = []
+    popupQuery = query
+    root.scrollTop = 0
     popupMode = 'adapter'
     popupAdapter = undefined
+    adapterShownFor = sessionId
+    const cached = adapterListCache.get(sessionId)
+    if (cached !== undefined) renderAdapterList(cached.data)
+    else render(t('delegate.selectAdapter'), [{ id: 'loading', label: t('delegate.loadingAgents') }])
+    if (adapterLoad?.sessionId === sessionId && adapterLoad.requestId === popupRequestId) return
+    if (!revalidate && cached !== undefined) return
     const requestId = ++popupRequestId
     popupCatalogRequest?.abort()
     const controller = new AbortController()
     popupCatalogRequest = controller
+    adapterLoad = { sessionId, requestId }
     const { signal } = controller
-    void (async () => {
-      const capability = await callCliRpc<DelegateCapability>(options.rpc, 'delegate/capability', { sessionId }, signal)
-      if (signal.aborted || popup !== root || popupRequestId !== requestId) return
-      if (!capability.supported) {
-        render(capability.message, [], false)
-        return
-      }
-      const [catalog, rolesState] = await Promise.all([
-        callCliRpc<readonly CodingNsCliAdapterDescriptor[]>(options.rpc, 'catalog', { sessionId }, signal),
-        refreshAgentRoles(options.rpc, { locale: options.locale.getSnapshot().active, signal }).catch(() => ({ roles: [] })),
-      ])
-      if (signal.aborted || popup !== root || popupMode !== 'adapter' || popupRequestId !== requestId) return
-      const fullCatalog = adapterCatalogWithDsh(catalog, options.dshVersion)
-      const roleOptions = delegateRoleOptions(rolesState.roles, fullCatalog)
-      const adapterOptions = delegateAdapterOptions(fullCatalog)
-      popupOptions = [...roleOptions, ...adapterOptions]
-      setDelegatePopupOptions(popupOptions)
-      const selectRole = (item: DelegateAdapterOption): void => {
-        const input = readSessionInput(ctx, popupSessionId)
-        const token = popupToken
-        if (input === undefined || token === undefined || item.roleSlug === undefined) return
-        delegateReferenceLabels.set(item.id, item.label)
-        const inserted = input.insertReference?.({
-          source: DELEGATE_REFERENCE_SOURCE,
-          ref: item.id,
-          label: item.label,
-          appearance: 'session',
-          clipboardText: `@${item.label}`,
-        }, token) === true
-        if (!inserted) {
-          const snapshot = input.state.getSnapshot()
-          const draft = snapshot.draft ?? ''
-          const replacement = encodeRoleDelegationCarrier(item.roleSlug, item.label)
-          input.setDraft?.(`${draft.slice(0, token.start)}${replacement}${draft.slice(token.end)}`)
-        }
-        close()
-      }
-      const rows = popupOptions
-        .filter((item) => query === '' || item.id.toLowerCase().includes(query) || item.label.toLowerCase().includes(query) || (item.detail?.toLowerCase().includes(query) ?? false))
-        .map((item) => {
-          const row: { id: string; label: string; detail?: string; description?: string; iconId?: string; iconUrl?: string; onClick: () => void } = {
-            id: item.id,
-            label: item.label,
-            ...(item.avatarUrl !== undefined ? { iconUrl: item.avatarUrl } : { iconId: item.id }),
-            onClick: () => {
-              if (item.roleSlug !== undefined) selectRole(item)
-              else void selectAdapter(item)
-            },
-          }
-          if (item.detail !== undefined) {
-            if (item.roleSlug !== undefined) row.description = item.detail
-            else row.detail = item.detail
-          }
-          return row
-        })
-      render(t('delegate.selectAdapter'), rows)
-    })().catch((error: unknown) => {
-      if (!signal.aborted && popup === root && popupRequestId === requestId) {
+    const current = (): boolean => !signal.aborted && popup === root && popupMode === 'adapter' && popupRequestId === requestId
+    void loadAdapterList(sessionId, signal).then((data) => {
+      if (!current()) return
+      const previous = adapterListCache.get(sessionId)
+      if (data.capability.supported) adapterListCache.set(sessionId, { data, at: Date.now() })
+      else adapterListCache.delete(sessionId)
+      // 内容没变就不重绘，避免已经在看的列表闪一下。
+      if (previous !== undefined && JSON.stringify(previous.data) === JSON.stringify(data)) return
+      renderAdapterList(data)
+    }).catch((error: unknown) => {
+      // 已有缓存时保留旧列表，只有从空白加载失败才显示错误。
+      if (current() && adapterListCache.get(sessionId) === undefined) {
         render(error instanceof Error ? error.message : t('delegate.catalogFailed'), [], false)
       }
     }).finally(() => {
       if (popupCatalogRequest === controller) popupCatalogRequest = undefined
+      if (adapterLoad?.requestId === requestId) adapterLoad = undefined
     })
+  }
+
+  /** 输入框获得焦点时悄悄把列表读进缓存，用户按下 `#` 时通常已经可以直接显示。 */
+  const prefetchAdapterList = (target: EventTarget | null): void => {
+    const element = target instanceof Element ? target : target instanceof Node ? target.parentElement : null
+    if (!element?.closest('[contenteditable="true"], textarea, input, [role="textbox"], [data-composer-input="true"]')) return
+    if (element.closest('[data-codingns-delegate-hash-popup]')) return
+    const sessionId = sessionIdFor(element)
+    if (sessionId === undefined || sessionId === '' || adapterPrefetches.has(sessionId)) return
+    const cached = adapterListCache.get(sessionId)
+    if (cached !== undefined && Date.now() - cached.at < 30_000) return
+    const task = loadAdapterList(sessionId, AbortSignal.timeout(10_000))
+      .then((data) => {
+        if (data.capability.supported) adapterListCache.set(sessionId, { data, at: Date.now() })
+      })
+      .catch(() => undefined)
+      .finally(() => { adapterPrefetches.delete(sessionId) })
+    adapterPrefetches.set(sessionId, task)
   }
 
   const scheduleRefresh = (target: EventTarget | null): void => {
@@ -693,7 +956,7 @@ function registerDelegateHashShortcut(ctx: Context, options: RegisterDelegateCom
   }
   const onInput = (event: Event): void => { scheduleRefresh(event.target) }
   const onCompositionEnd = (event: Event): void => { scheduleRefresh(event.target) }
-  const onFocus = (event: FocusEvent): void => { scheduleRefresh(event.target) }
+  const onFocus = (event: FocusEvent): void => { scheduleRefresh(event.target); prefetchAdapterList(event.target) }
   const onKeyup = (event: KeyboardEvent): void => {
     if (event.key.length === 1 || event.key === 'Backspace' || event.key === 'Delete') scheduleRefresh(event.target)
   }
@@ -720,7 +983,7 @@ function registerDelegateHashShortcut(ctx: Context, options: RegisterDelegateCom
   window.addEventListener('resize', onResize)
   window.visualViewport?.addEventListener('resize', onResize)
   window.visualViewport?.addEventListener('scroll', onResize)
-  return () => {
+  const dispose = (): void => {
     unsubscribeCatalog()
     close()
     cancelRefresh()
@@ -734,6 +997,7 @@ function registerDelegateHashShortcut(ctx: Context, options: RegisterDelegateCom
     window.visualViewport?.removeEventListener('resize', onResize)
     window.visualViewport?.removeEventListener('scroll', onResize)
   }
+  return { openModels, dispose }
 }
 
 /** 读取编辑器当前文本；状态快照发布前先用 DOM 文本识别本轮输入。 */
