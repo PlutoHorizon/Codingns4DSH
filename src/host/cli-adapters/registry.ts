@@ -180,7 +180,7 @@ export class CodingNsCliAdapterRegistry {
     await this.requireEnabledDriver(config.adapterId).releaseIdleSession?.(sessionId)
   }
   async withHistoryImport<T>(sessionId: string, task: () => Promise<T>): Promise<T> {
-    if (this.disposed || this.executingSessions.size || this.segmentedTurns.size || this.importingSessions.size
+    if (this.disposed || this.executingSessions.has(sessionId) || this.segmentedTurns.has(sessionId) || this.importingSessions.has(sessionId)
       || this.archivingSessions.has(sessionId) || this.maintenanceAdapters.size) throw new Error('Agent 或历史导入正在运行，请稍后同步')
     this.importingSessions.add(sessionId)
     try { return await task() } finally { this.importingSessions.delete(sessionId) }
@@ -925,7 +925,7 @@ export class CodingNsCliAdapterRegistry {
 
   /** 供原生 Subagent Provider 执行首轮；不创建普通外部会话索引。 */
   async *runSubagentTurn(input: CodingNsCliTurnInput & { readonly adapterId: CodingNsCliAdapterId }): AsyncIterable<CodingNsAgentEvent> {
-    if (this.importingSessions.size || this.maintenanceAdapters.has(input.adapterId) || this.executingSessions.has(input.sessionId)) {
+    if (this.importingSessions.has(input.sessionId) || this.maintenanceAdapters.has(input.adapterId) || this.executingSessions.has(input.sessionId)) {
       throw new CodingNsRpcError('CODINGNS_CLI_MANAGEMENT_BUSY', 'This Agent or session is already busy.')
     }
     const driver = this.requireEnabledDriver(input.adapterId)
@@ -958,7 +958,7 @@ export class CodingNsCliAdapterRegistry {
     if (this.maintenanceAdapters.has(input.adapterId)) {
       throw new CodingNsRpcError('CODINGNS_CLI_MANAGEMENT_BUSY', 'Wait for this Agent’s installation change to finish.')
     }
-    if (this.importingSessions.size || this.executingSessions.has(input.sessionId)) {
+    if (this.importingSessions.has(input.sessionId) || this.executingSessions.has(input.sessionId)) {
       throw new CodingNsRpcError('CODINGNS_CLI_INVALID_SESSION', '外部会话已有一轮执行正在进行')
     }
     this.executingSessions.set(input.sessionId, input.adapterId)

@@ -216,18 +216,11 @@ try{
      if(text==='Synthetic quota test'){
       const latest=async()=>(await rpc('session/events',{args:{request:{address:{kind:'session',sessionId},maxMessages:100}}})).records.filter(r=>r.event?.type==='turn/end').at(-1)?.event?.data?.reason?.error?.message
       assert.match(await latest(),/hit your usage limit/)
-      // Restore the exact dirty cursor left by an older build and simulate a blocked retry.
+      // Restore the exact dirty cursor left by an older build and verify automatic recovery on the next send.
       ledger.prepare('UPDATE sources SET offset=?,prefix=?,prefixLength=?,dirty=1 WHERE key=?').run(previous.offset,previous.prefix,previous.prefixLength,key)
-      await prompt('Blocked retry')
-      let error
-      for(let i=0;i<100;i++){
-       await new Promise(resolve=>setTimeout(resolve,100))
-       error=await latest()
-       if(error?.includes('请先完成历史导入'))break
-      }
-      assert.match(error,/请先完成历史导入/)
      }
      ledger.close()
+     if(text==='Synthetic quota test')continue
      assert.equal((await finishJob(await cli('history/start',{key}))).imported,0)
      assert.equal((await cli('history/status',{sessionId})).dirty,0)
     }

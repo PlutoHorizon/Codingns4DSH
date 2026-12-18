@@ -84,3 +84,28 @@ test('late bookkeeping is left for ordinary incremental import',async t=>{
  saved.prefix='invalid'
  await assert.rejects(run(),/Q_PREFIX/)
 })
+
+test('user abort with blocked retry and late bookkeeping recovers to verified cut',async t=>{
+ const root=await realpath(await mkdtemp(join(tmpdir(),'quota-')))
+ t.after(()=>rm(root,{recursive:true,force:true}))
+ const reader=new NativeHistoryReader({codex:root})
+ const file=join(root,'head.jsonl')
+ const source={agent:'codex',file,root,providerSessionId:'test'}
+ await writeFile(file,lines([msg('previous import')]))
+ const snap=await reader.snapshot(source)
+ const saved={key:'test',bytes:12,offset:snap.size,identity:snap.identity,prefixLength:snap.size,prefix:await reader.prefix(snap,snap.size)}
+ await appendFile(file,lines([marker('task_started'),msg('question'),marker('turn_aborted')]))
+ const cut=(await reader.snapshot(source)).size
+ await appendFile(file,lines([{...marker('task_started'),timestamp:'2026-01-03T00:00:00Z',payload:{type:'maintenance'}},msg('next question')]))
+ const time=Date.parse('2026-01-02')
+ const events=[{type:'turn/start',time,data:{turn:1}},{type:'user/message',data:{source:{kind:'user'},content:[{type:'text',text:'question'}]}},{type:'turn/end',time:time+100,data:{turn:1,reason:{kind:'aborted',reason:{kind:'user'}}}}]
+ events.push({type:'turn/start',time:time+110,data:{turn:2}},{type:'turn/end',time:time+120,data:{turn:2,reason:{kind:'error',error:{code:'PROVIDER_ERROR',message:'请先完成历史导入/同步，再继续原生会话'}}}})
+ const session={seq:events.length,eventAt:i=>events[i]}
+ const run=async()=>planInterruptedCodexSync(reader,source,source,await reader.snapshot(source),saved,session,new Map(),new Map(),new AbortController().signal)
+ const {page}=await run()
+ assert.equal(page.offset,cut)
+ assert(page.size>cut)
+ assert.deepEqual(page.messages,[])
+ saved.prefix='invalid'
+ await assert.rejects(run(),/Q_PREFIX/)
+})

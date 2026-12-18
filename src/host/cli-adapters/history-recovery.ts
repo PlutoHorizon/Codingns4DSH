@@ -70,12 +70,12 @@ export async function planInterruptedCodexSync(
   signal: AbortSignal,
 ): Promise<{ page: HistoryPage; skipId?: string }> {
   const refuse = () => new Error('上次原生续接中断，现有记录不足以安全核对；已保留导入进度')
-  const quota = quotaTurn(session)
-  if (quota && source.agent === 'codex') {
-    if (!sameHistoryLayout(previous, source) || snapshot.identity !== saved.identity) throw new Error('额度恢复：日志布局已改变 [Q_LAYOUT]')
-    if (saved.prefixLength !== saved.offset || saved.offset <= 0 || await reader.prefix(snapshot, saved.offset, signal) !== saved.prefix) throw new Error('额度恢复：历史前缀不匹配 [Q_PREFIX]')
-    const boundary = await quotaBoundary(source,snapshot,saved.offset,session,signal)
-    if (typeof boundary !== 'number') throw new Error('额度恢复：未能安全匹配回合 ['+boundary+']')
+  const failureTurn = recoverableTurn(session)
+  if (failureTurn && source.agent === 'codex') {
+    if (!sameHistoryLayout(previous, source) || snapshot.identity !== saved.identity) throw new Error('续聊恢复：日志布局已改变 [Q_LAYOUT]')
+    if (saved.prefixLength !== saved.offset || saved.offset <= 0 || await reader.prefix(snapshot, saved.offset, signal) !== saved.prefix) throw new Error('续聊恢复：历史前缀不匹配 [Q_PREFIX]')
+    const boundary = await verifiedBoundary(source,snapshot,saved.offset,session,signal)
+    if (typeof boundary !== 'number') throw new Error('续聊恢复：未能安全匹配回合 ['+boundary+']')
     // A later independent turn is not part of the failed live request.
     // Return a verified cut; the standard sync loop imports the rest.
     return {page:{offset:boundary,size:snapshot.size,identity:snapshot.identity,stamp:snapshot.stamp,partial:false,messages:[]}}
@@ -197,7 +197,8 @@ const quotaError = /^(?:you['’]ve hit your usage limit\b|usage_limit_reached\b
 
 // A retry rejected by beforeTurn never reached Codex. Look through only those
 // specific errors, never through an unrelated successful or failed turn.
-function quotaTurn(session: HistorySession) {
+function recoverableTurn(session: HistorySession) {
+  let aborted = false
   let end: number | undefined, turn: number | undefined, prompt: string | undefined
   for (let i = session.seq - 1; i >= 0; i--) {
     const event = session.eventAt(i)
@@ -205,10 +206,14 @@ function quotaTurn(session: HistorySession) {
     const data = event.data
     if (event.type === 'turn/end') {
       const reason = data?.reason
-      if (end !== undefined || reason?.kind !== 'error' || reason.error?.code !== 'PROVIDER_ERROR') return
-      const message = reason.error.message
-      if (message === '请先完成历史导入/同步，再继续原生会话') continue
-      if (!quotaError.test(message) || !Number.isFinite(event.time)) return
+      if (end !== undefined || !Number.isFinite(event.time)) return
+      aborted = reason?.kind === 'aborted' && reason.reason?.kind === 'user'
+      if (!aborted) {
+        if (reason?.kind !== 'error' || reason.error?.code !== 'PROVIDER_ERROR') return
+        const message = reason.error.message
+        if (message === '请先完成历史导入/同步，再继续原生会话' || message === '另一导入会话正在续接或保存，请稍后发送') continue
+        if (!quotaError.test(message)) return
+      }
       end = event.time
       turn = data.turn
     } else if (end !== undefined && event.type === 'user/message' && data?.source?.kind === 'user') {
@@ -217,7 +222,7 @@ function quotaTurn(session: HistorySession) {
       if (!prompt) return
     } else if (end !== undefined && event.type === 'turn/start') {
       if (!prompt || data?.turn !== turn || typeof event.time !== 'number' || !(event.time <= end)) return
-      return { start: event.time, end, prompt }
+      return { start: event.time, end, prompt, aborted }
     }
   }
 }
@@ -227,14 +232,14 @@ function quotaTurn(session: HistorySession) {
 export async function verifiedQuotaTurn(
   source: Transcript, snapshot: HistorySnapshot, offset: number, session: HistorySession, signal?: AbortSignal,
 ): Promise<boolean> {
-  return await quotaBoundary(source,snapshot,offset,session,signal) === snapshot.size
+  return await verifiedBoundary(source,snapshot,offset,session,signal) === snapshot.size
 }
 
-async function quotaBoundary(
+async function verifiedBoundary(
   source: Transcript, snapshot: HistorySnapshot, offset: number, session: HistorySession, signal?: AbortSignal,
 ): Promise<number|string> {
   if (source.agent !== 'codex' || snapshot.size - offset > 32 * 1024 * 1024) return 'Q_HEAD'
-  const failure = quotaTurn(session)
+  const failure = recoverableTurn(session)
   const head = snapshot.spans.at(-1)
   if (!failure || !head || offset < head.start || offset > snapshot.size) return 'Q_HEAD'
   if (offset === snapshot.size) return snapshot.size
@@ -266,6 +271,7 @@ async function quotaBoundary(
         if (p?.type === 'task_complete' || p?.type === 'turn_aborted' ||
             (p?.type === 'error' && (quotaError.test(p.message) || p.codex_error_info === 'usage_limit_exceeded'))) {
           if (!id || !matched || (p.type !== 'error' && p.turn_id !== id)) return 'Q_TERM'
+          if (failure.aborted && (p.type !== 'turn_aborted' || Math.abs(time - failure.end) > 2000)) return 'Q_TERM'
           terminal = true
         }
       }

@@ -235,3 +235,17 @@ test('non-imported prompts are forwarded unchanged and parallel preflights canno
   await assert.rejects(a.preparePrompt(sessionId),/正在同步/)
   await first
 })
+
+test('a long approval only blocks its own native thread, concurrent ends both persist',async t=>{
+  const {a,b,file,key,record}=await setup(t)
+  const one=await a.sync(key,undefined)
+  await a.beforeTurn(one.sessionId)
+  await writeFile(join(file,'..','other.jsonl'),record('other'))
+  const other=(await a.discover('codex')).sessions.find(s=>s.providerSessionId==='other')!
+  const two=await a.sync(other.key,undefined)
+  await a.beforeTurn(two.sessionId)
+  await assert.rejects(b.sync(key,undefined))
+  await assert.rejects(a.sync(other.key,undefined))
+  await Promise.all([a.afterTurn(one.sessionId),a.afterTurn(two.sessionId)])
+  for(const id of [one.sessionId,two.sessionId])assert.equal(a.status(id)?.dirty,0)
+})

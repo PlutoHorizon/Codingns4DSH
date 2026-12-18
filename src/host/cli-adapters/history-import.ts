@@ -36,9 +36,11 @@ export class HistoryImportService {
   private db: DatabaseSync | undefined
   // A separate SQLite writer lease spans the native turn, not a transaction
   // on the ledger. A crashed host releases it without clearing the dirty bit.
-  private liveLease: DatabaseSync | undefined
-  private acquireLease() {
-    const lease = new DatabaseSync(join(this.root, 'activity.sqlite'))
+  private readonly liveLeases = new Map<string, DatabaseSync>()
+  private pending = Promise.resolve()
+  private readonly saving = new Map<string, Promise<void>>()
+  private acquireLease(key: string) {
+    const lease = new DatabaseSync(join(this.root, 'activity-' + digest(key) + '.sqlite'))
     try { lease.exec('BEGIN IMMEDIATE'); return lease }
     catch (error) {
       lease.close()
@@ -49,8 +51,8 @@ export class HistoryImportService {
   private releaseTurn(target: string) {
     this.finishedTargets.delete(target)
     this.liveTargets.delete(target)
-    this.liveLease?.close()
-    this.liveLease = undefined
+    this.liveLeases.get(target)?.close()
+    this.liveLeases.delete(target)
   }
   private disposed = false
   private readonly lifetime = new AbortController()
@@ -76,21 +78,44 @@ export class HistoryImportService {
     this.disposed = true
     this.lifetime.abort()
     if (!this.active.size) {
-      this.liveLease?.close()
-      this.liveLease = undefined
+      for (const lease of this.liveLeases.values()) lease.close()
+      this.liveLeases.clear()
       this.db?.close()
       this.db = undefined
     }
   }
   private saved(key: string) { const row = this.database().prepare('SELECT * FROM sources WHERE key=?').get(key) as unknown as Saved | undefined; if (!row) throw new Error('请先发现并选择原生会话'); return row }
-  private async exclusive<T>(key: string, task: () => Promise<T>): Promise<T> {
-    if (this.active.has(key) || this.active.size >= 1) throw new Error('历史任务正在运行，请稍后重试（导入任务串行）')
-    const db = this.database()
-    const lease = this.liveLease ? undefined : this.acquireLease()
-    this.active.add(key)
-    // A SQLite write transaction serializes separate Host processes too; no unbounded queue.
-    try { db.exec('BEGIN IMMEDIATE'); try { const result = await task(); db.exec('COMMIT'); return result } catch (e) { db.exec('ROLLBACK'); throw e } }
-    finally { lease?.close(); this.active.delete(key); if (this.disposed && !this.active.size) { this.db?.close(); this.db = undefined } }
+  // Queue ledger operations only. A native turn never holds the ledger while
+  // waiting for a model, tool or user approval.
+  private serial<T>(task: () => Promise<T>): Promise<T> {
+    const result = this.pending.then(() => {
+      this.lifetime.signal.throwIfAborted()
+      return task()
+    })
+    this.pending = result.then(() => {}, () => {})
+    return result
+  }
+  private exclusive<T>(key: string, task: () => Promise<T>, finishing = false): Promise<T> {
+    return this.serial(async () => {
+      const db = this.database()
+      const lease = finishing || key === 'discover' ? undefined : this.acquireLease(key)
+      this.active.add(key)
+      try {
+        db.exec('BEGIN IMMEDIATE')
+        try {
+          const result = await task()
+          db.exec('COMMIT')
+          return result
+        } catch (error) {
+          db.exec('ROLLBACK')
+          throw error
+        }
+      } finally {
+        lease?.close()
+        this.active.delete(key)
+        if (this.disposed) this.close()
+      }
+    })
   }
   private async deleted(target: string, strict = false) {
     if (!this.native?.historyTargetDeleted || this.liveTargets.has(target)) return false
@@ -109,7 +134,6 @@ export class HistoryImportService {
     return { ...page, sessions }
   }
   async discover(agent: HistoryAgent, cursor = 0, signal?: AbortSignal, primary = false) {
-    if (this.liveTargets.size) throw new Error('导入会话正在续接或保存，请稍后读取历史')
     if (!['claude-code','codex'].includes(agent)) throw new Error('本版仅支持 Claude Code 与 Codex')
     signal = signal ? AbortSignal.any([signal,this.lifetime.signal]) : this.lifetime.signal
     return this.exclusive('discover', async () => {
@@ -191,7 +215,7 @@ export class HistoryImportService {
   }
   async sync(key: string, requestedTarget: string | undefined, signal?: AbortSignal, cursor: HistoryHashCursor = {}): Promise<HistoryImportResult> {
     signal = signal ? AbortSignal.any([signal,this.lifetime.signal]) : this.lifetime.signal
-    if (this.liveTargets.size) throw new Error('导入会话正在续接或保存，请稍后同步')
+    if (this.liveTargets.has(this.saved(key).target ?? '')) throw new Error('导入会话正在续接或保存，请稍后同步')
     return withHistoryFiles(() => this.exclusive(key, async () => {
       signal?.throwIfAborted()
       this.native?.assertHistoryWritable?.()
@@ -376,12 +400,13 @@ export class HistoryImportService {
   }
   private readonly preparing = new Set<string>()
   async preparePrompt(target: string) {
+    if (this.saving.has(target)) await this.saving.get(target)
     if (this.disposed || this.liveTargets.has(target) || (!this.db && !existsSync(join(this.root,'index.sqlite')))) return
     const saved = this.database().prepare('SELECT * FROM sources WHERE target=?').get(target) as unknown as Saved | undefined
     if (!saved) return
     const previous = JSON.parse(saved.source) as Transcript
     if (previous.agent !== 'codex') return
-    if (this.preparing.has(target) || this.syncJob?.state === 'running') throw new Error('正在同步历史')
+    if (this.preparing.has(target) || (this.syncJob?.state === 'running' && this.syncJob.key === saved.key)) throw new Error('正在同步历史')
     this.preparing.add(target)
     try {
       const bound = this.registry.getSession(target)
@@ -415,13 +440,17 @@ export class HistoryImportService {
     } finally { this.preparing.delete(target) }
   }
   async beforeTurn(target: string) {
+    if (!this.binding(target)) return
+    if (this.saving.has(target)) await this.saving.get(target)
+    return this.serial(() => this.claimTurn(target))
+  }
+  private async claimTurn(target: string) {
     if (this.disposed) return
     if (!this.db && !existsSync(join(this.root, 'index.sqlite'))) return
     const saved = this.database().prepare('SELECT * FROM sources WHERE target=?').get(target) as unknown as Saved | undefined
     if (!saved) return
-    if (this.active.size) throw new Error('历史操作正在进行，请稍后发送')
-    if (this.liveTargets.size) throw new Error('另一导入会话正在续接或保存，请稍后发送')
-    this.liveLease = this.acquireLease()
+    if (this.liveTargets.has(target)) throw new Error('该导入会话正在续接或保存')
+    this.liveLeases.set(target, this.acquireLease(saved.key))
     this.liveTargets.add(target)
     try {
       const bound = this.registry.getSession(target), expected = JSON.parse(saved.source) as Transcript
@@ -444,7 +473,14 @@ export class HistoryImportService {
   async afterTurn(target: string) {
     // Only a turn admitted by this process may advance the live cursor. Failed
     // beforeTurn calls and imported historical turn/end events must never do so.
-    if (this.disposed || !this.liveTargets.has(target) || this.active.size) return
+    if (this.disposed || !this.liveTargets.has(target)) return
+    const pending = this.saving.get(target)
+    if (pending) return pending
+    const saving = this.finishTurn(target).finally(() => this.saving.delete(target))
+    this.saving.set(target, saving)
+    return saving
+  }
+  private async finishTurn(target: string) {
     try {
       if (!this.db && !existsSync(join(this.root, 'index.sqlite'))) return
       const saved = this.database().prepare('SELECT * FROM sources WHERE target=? AND dirty=1').get(target) as unknown as Saved | undefined
@@ -480,7 +516,7 @@ export class HistoryImportService {
         if ((await this.reader.snapshot(source)).stamp !== snapshot.stamp) throw new Error('续聊期间日志仍在写入')
         this.database().prepare('UPDATE sources SET source=?,offset=?,identity=?,prefix=?,prefixLength=?,complete=1,dirty=0 WHERE key=?')
           .run(JSON.stringify(source), offset, snapshot.identity, hash, offset, saved.key)
-      })
+      }, true)
     } finally { this.releaseTurn(target) }
   }
 }
