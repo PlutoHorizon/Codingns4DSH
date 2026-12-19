@@ -88,7 +88,7 @@ await run('i18n', join(bin, 'pnpm'), ['run', 'i18n:check'])
 if (await run('build', join(bin, 'pnpm'), ['run', 'build'])) {
   const tests = focused ? ['plugin-update.spec.ts', 'plugin-update-browser.spec.ts', 'client-settings-promo.spec.ts', 'client-entry.spec.ts'] : (await readdir(join(workspace, 'tests'))).filter(name => name.endsWith('.spec.ts')).sort()
   await run('tests', process.execPath, ['--import', './tests/register-css-loader.mjs', '--test', '--test-concurrency=1', ...tests.map(name => `tests/${name}`)])
-  if (await run('pack', join(bin, 'npm'), ['pack', '--ignore-scripts', '--json', '--pack-destination', artifacts])) {
+  if (await run('pack', join(bin, 'npm'), ['pack', '--loglevel=error', '--ignore-scripts', '--json', '--pack-destination', artifacts])) {
     const packed = JSON.parse(await readFile(join(artifacts, 'pack.log'), 'utf8'))
     const target = join(workspace, 'data/build/package-smoke')
     await mkdir(target, { recursive: true })

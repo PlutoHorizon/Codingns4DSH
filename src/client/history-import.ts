@@ -168,7 +168,7 @@ export function HistoryImportControl(props: { t: CodingNsTranslator; rpc: Coding
               h('div',{className:'cn-h-extra'},row.preview&&h('p',null,row.preview),h('div',null,row.cwd),row.originalCwd&&h('div',null,t('historyImport.originalPath'), ' · ',row.originalCwd),h('code',null,row.providerSessionId),row.unavailable&&h('div',null,row.unavailable))),
             h('div',{className:'cn-h-line'},
               h('small',{title:row.cwd},[row.agent==='codex'?'Codex':'Claude Code',row.originalCwd?row.cwd:row.cwd.split(/[\\/]/).filter(Boolean).pop()||row.cwd,row.subagent?t('historyImport.child'):'',row.agentCreated?t('historyImport.agentCreated'):'',row.archived?t('historyImport.archived'):'',row.targetSessionId?(row.complete ? t('historyImport.imported') : t('historyImport.partial')):''].filter(Boolean).join(' · ')),
-              row.agent === 'codex' && row.targetSessionId && !row.unavailable && !row.originalCwd && !row.archived && !row.subagent &&
+              row.agent === 'codex' && row.targetSessionId && row.complete && !row.unavailable && !row.originalCwd && !row.archived && !row.subagent &&
                 h(DshButton, { disabled: busy || syncing || scanning, onClick: () => void compactNew(row) }, t('historyImport.compactNew')),
               row.unavailable?h('span',{style:{fontSize:12,color:'var(--dsw-alias-state-warning-primary,#a96900)'},title:row.unavailable},t('historyImport.blocked')):h(DshButton,{disabled:busy||syncing||scanning,onClick:()=>void sync(row.key)},(row.targetSessionId ? t('historyImport.sync') : t('historyImport.import')))))),
           visible.length>limit&&h(DshButton,{onClick:()=>setLimit(n=>n+40)},t('historyImport.more')))),

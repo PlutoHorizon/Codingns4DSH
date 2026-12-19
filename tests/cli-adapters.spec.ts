@@ -4279,13 +4279,13 @@ test('sessionController 晚于 bridge 就绪时仍会安装 fork 钩子，释放
   const parent = { id: 'late-source', header: { id: 'late-source', isSeeded: false }, snapshotEvents: () => [] }
   const proto = { async fork() { return { sessionId: 'late-child' } } }
   const controller = Object.create(proto) as { fork(request: { readonly sessionId: string }): Promise<{ readonly sessionId: string }> }
-  let ready: ((scoped: { get(name: string): unknown }) => unknown) | undefined
+  const listeners: Array<(scoped: { get(name: string): unknown }) => unknown> = []
   let disposedScope = false
   const dshContext = {
     get() { return undefined },
     inject(names: readonly string[], callback: (scoped: { get(name: string): unknown }) => unknown) {
       assert.deepEqual(names, ['sessionController'])
-      ready = callback
+      listeners.push(callback)
       return { dispose() { disposedScope = true } }
     },
   }
@@ -4313,10 +4313,10 @@ test('sessionController 晚于 bridge 就绪时仍会安装 fork 钩子，释放
   features.register(createCliAdaptersFeature({ registry }))
   await features.start('cliAdapters')
   try {
-    assert.notEqual(ready, undefined)
+    assert.ok(listeners.length > 0)
     assert.equal(Object.hasOwn(controller, 'fork'), false)
     // sessionController 晚到：钩子此时才装上。
-    ready?.({ get: (name) => name === 'sessionController' ? controller : undefined })
+    for (const ready of listeners) ready({ get: (name) => name === 'sessionController' ? controller : undefined })
     assert.equal(Object.hasOwn(controller, 'fork'), true)
     assert.deepEqual(await controller.fork({ sessionId: 'late-source' }), { sessionId: 'late-child' })
     assert.equal(sessionStore.get('late-child')?.adapterId, 'codex')

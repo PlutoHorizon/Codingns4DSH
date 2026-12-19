@@ -218,7 +218,7 @@ export class HistoryImportService {
   async compactNew(key: string, target: string, abort?: AbortSignal) {
     const signal = AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(120000), ...(abort ? [abort] : [])])
     const saved = this.saved(key)
-    if (!this.native || saved.target !== target || saved.dirty || this.liveTargets.has(target))
+    if (!this.native || saved.target !== target || !saved.complete || saved.dirty || this.liveTargets.has(target))
       throw new Error('请先同步已绑定的空闲会话')
     this.native.assertHistoryWritable?.()
     const config = this.registry.getSession(target)
@@ -231,14 +231,25 @@ export class HistoryImportService {
     const lease = this.acquireLease(key)
     try {
       const source = await this.reader.resolve(prior, signal)
-      const block = await compactBlock(source.file, () => this.registry.compact(target, source.cwd, signal), signal)
+      await checkWriter(source)
+      const snapshot = await this.reader.snapshot(source)
+      if (!sameHistoryLayout(prior, source) || saved.identity !== snapshot.identity ||
+          saved.offset !== snapshot.size || saved.prefixLength !== saved.offset ||
+          saved.prefix !== await this.reader.prefix(snapshot, saved.offset, signal) ||
+          (await this.reader.snapshot(source)).stamp !== snapshot.stamp || await this.deleted(target, true))
+        throw new Error('原会话有变化，请先增量同步后再压缩')
+      const block = await compactBlock(source.file, async () => {
+        const result = await this.registry.compact(target, source.cwd, signal)
+        await this.registry.releaseHistorySession(target)
+        return result
+      }, signal)
       if (this.registry.getSession(target).providerSessionId !== source.providerSessionId)
         throw new Error('原会话绑定已变化，请刷新')
       const child = await createHandoff(source, block, config.modelId, signal)
       try {
         // Inspect the exact new rollout. A paginated discovery can miss a thread without a first turn.
         const row = await this.reader.inspect('codex', child.path)
-        if (!row || row.providerSessionId !== child.id || row.cwd !== source.cwd || row.key === key)
+        if (!row || row.providerSessionId !== child.id || await realpath(row.cwd) !== await realpath(source.cwd) || row.key === key)
           throw new Error('新会话目录或标识不匹配')
         await this.exclusive(row.key, async () => {
           this.database().prepare('INSERT OR IGNORE INTO sources(key,source) VALUES(?,?)')

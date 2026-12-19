@@ -66,7 +66,7 @@ const send=value=>console.log(JSON.stringify(value))
 const append=()=>appendFileSync(fixture.path,JSON.stringify(agent==='claude'
  ? {type:'assistant',uuid:'live-response',sessionId:fixture.id,message:{role:'assistant',content:[{type:'text',text:answer}]}}
  : {type:'response_item',payload:{id:'live-response',type:'message',role:'assistant',content:[{type:'output_text',text:answer}]}})+'\n')
-let resumed=false
+let resumed=false, handoff
 createInterface({input:process.stdin}).on('line',line=>{
  const msg=JSON.parse(line)
  if(agent==='claude'){
@@ -89,7 +89,23 @@ createInterface({input:process.stdin}).on('line',line=>{
   reply({thread:{id}})
   return
  }
- if(msg.method==='thread/start')process.exit(4)
+ if(msg.method==='thread/compact/start'){
+  appendFileSync(fixture.path,JSON.stringify({type:'compacted',payload:{replacement_history:[{type:'compaction',encrypted_content:'fixture-only'}]}})+'\n')
+  reply({});event('thread/compacted',{threadId:fixture.id});return
+ }
+ if(msg.method==='thread/start'){
+  if(process.cwd()!==process.env.CODEX_HOME)process.exit(4)
+  const id=require('node:crypto').randomUUID(),cwd=msg.params.cwd
+  handoff={id,cwd,path:require('node:path').join(process.env.CODEX_HOME,'sessions','rollout-2026-11-16T00-00-01-'+id+'.jsonl')}
+  appendFileSync(handoff.path,JSON.stringify({type:'session_meta',payload:{id,cwd}})+'\n')
+  reply({thread:handoff});return
+ }
+ if(handoff && msg.method==='thread/inject_items'){
+  if(msg.params.threadId!==handoff.id||msg.params.items.length!==1||msg.params.items[0].encrypted_content!=='fixture-only')process.exit(5)
+  appendFileSync(handoff.path,JSON.stringify({type:'response_item',payload:msg.params.items[0]})+'\n')
+  reply({});return
+ }
+ if(handoff && msg.method==='thread/read'){reply({thread:handoff});return}
  if(msg.method==='thread/resume'){
   if(msg.params.threadId!==fixture.id)process.exit(3)
   resumed=true
@@ -133,7 +149,7 @@ try{
   const found=await cli('history/discover',{adapterId:f.agent,cursor:0});assert.equal(found.sessions.length,1)
   const key=found.sessions[0].key;assert.equal(found.sessions[0].targetSessionId,undefined)
   let staleId
-  if (!snapshot && f.agent==='codex') {
+  if (!snapshot && f.agent==='codex' && !process.env.CODINGNS_VERIFY_HANDOFF) {
    // Reproduce a failed import leaving an empty DSH session at the previous path.
    staleId='session-'+[key.slice(0,8),key.slice(8,12),key.slice(12,16),key.slice(16,20),key.slice(20,32)].join('-')
    const blank=await rpc('session/create',{args:{request:{sessionId:staleId,cwd:f.cwd}}})
@@ -241,6 +257,18 @@ try{
     assert.equal((await cli('session/get',{sessionId:second.sessionId})).providerSessionId,calls[1])
     assert.equal((await cli('session/get',{sessionId:child.sessionId})).providerSessionId,calls[0])
     report.distinctCodexForks=calls.length
+    if(staleId){
+     await assert.rejects(cli('history/compact-new',{key,sessionId:imported.sessionId}),/未移动/)
+    }else{
+     const next=await cli('history/compact-new',{key,sessionId:imported.sessionId})
+     assert.notEqual(next.sessionId,imported.sessionId)
+     const fresh=await cli('session/get',{sessionId:next.sessionId})
+     assert.equal(fresh.adapterId,'codex')
+     assert.ok(fresh.providerSessionId && fresh.providerSessionId!==f.id)
+     assert.equal((await cli('session/get',{sessionId:imported.sessionId})).providerSessionId,f.id)
+     assert.equal((await cli('history/status',{sessionId:next.sessionId})).complete,1)
+     console.log('Codex compact-new created a separate bound DSH session')
+    }
    }
    nativeResume=true
   }

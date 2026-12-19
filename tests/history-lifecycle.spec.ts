@@ -249,3 +249,45 @@ test('a long approval only blocks its own native thread, concurrent ends both pe
   await Promise.all([a.afterTurn(one.sessionId),a.afterTurn(two.sessionId)])
   for(const id of [one.sessionId,two.sessionId])assert.equal(a.status(id)?.dirty,0)
 })
+
+test('compactNew blocks stale history, wrong binding and concurrent calls across hosts',async t=>{
+  const {a,b,key,file,registry}=await setup(t)
+  const {sessionId}=await a.sync(key,undefined)
+  await assert.rejects(a.compactNew(key,'other'))
+  let calls=0
+  registry.compact=async()=>{
+    calls++
+    await assert.rejects(b.compactNew(key,sessionId))
+    throw new Error('synthetic failure')
+  }
+  await assert.rejects(a.compactNew(key,sessionId),/synthetic failure/)
+  assert.equal(calls,1)
+  await appendFile(file,'{"type":"event_msg","payload":{"type":"task_started"}}\n')
+  await assert.rejects(b.compactNew(key,sessionId),/增量同步/)
+  assert.equal(calls,1)
+  assert.equal((await a.sync(key,undefined)).imported,0)
+})
+
+test('isolated Codex CLI persists a fresh child and DSH can bind and resume it',
+  {skip:process.env.TEST_CODEX_HANDOFF!=='1'},async t=>{
+  const {a,key,file,registry,sessions}=await setup(t)
+  const {sessionId}=await a.sync(key,undefined)
+  registry.compact=async()=>{
+    await appendFile(file,JSON.stringify({type:'compacted',payload:{replacement_history:[
+      {type:'compaction',encrypted_content:'synthetic-only'}]}})+'\n')
+    return {compacted:true}
+  }
+  const result=await a.compactNew(key,sessionId)
+  assert.notEqual(result.sessionId,sessionId)
+  assert.equal(sessions.size,2)
+  assert.equal(registry.getSession(sessionId).providerSessionId,'initial')
+  const child=registry.getSession(result.sessionId)
+  assert.ok(child.providerSessionId && child.providerSessionId!=='initial')
+  await a.preparePrompt(result.sessionId)
+  await a.beforeTurn(result.sessionId)
+  await a.afterTurn(result.sessionId)
+  assert.equal(a.status(result.sessionId)?.dirty,0)
+  // The source receives one native compaction marker, exactly once.
+  assert.equal((await a.sync(key,undefined)).imported,1)
+  assert.equal((await a.sync(key,undefined)).imported,0)
+})
