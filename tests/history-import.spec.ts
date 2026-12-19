@@ -637,3 +637,27 @@ test('Codex quota recovery only acknowledges a single verified finished turn', a
     assert.equal(await check([{...start,timestamp:new Date(now-10000).toISOString()},prompt,end]),false)
   } finally { await rm(f.root,{recursive:true,force:true}) }
 })
+
+test('Codex settings-only recovery requires a complete tail for the same thread', async () => {
+  const { onlyThreadSettings } = await import('../data/build/dist/host/cli-adapters/history-recovery.js')
+  const f = await fixture()
+  try {
+    const file = join(f.root, 'sessions', '2026', 'settings.jsonl')
+    const header = JSON.stringify({ type: 'session_meta', payload: { id: 'test-thread', cwd: '/tmp' } }) + '\n'
+    await writeFile(file, header)
+    const source = (await f.reader.discover('codex')).candidates[0]!
+    const record = (id: string) => JSON.stringify({
+      type: 'event_msg', payload: { type: 'thread_settings_applied', thread_id: id },
+    }) + '\n'
+    const check = async (tail: string) => {
+      await writeFile(file, header + tail)
+      return onlyThreadSettings(source, await f.reader.snapshot(source), Buffer.byteLength(header), new AbortController().signal)
+    }
+    const settings = record('test-thread')
+    assert.equal(await check(settings + settings), true)
+    assert.equal(await check(''), false)
+    assert.equal(await check(record('other')), false)
+    assert.equal(await check(settings + '{'), false)
+    assert.equal(await check(settings + '{"type":"event_msg","payload":{"type":"task_started"}}\n'), false)
+  } finally { await rm(f.root, { recursive: true, force: true }) }
+})

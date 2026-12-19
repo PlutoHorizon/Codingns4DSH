@@ -45,7 +45,11 @@ export function installHistoryPreflight(controller: unknown, prepare: (id: strin
     if (active && typeof request?.sessionId === 'string') {
       try { await prepare(request.sessionId) }
       catch (e) {
-        const reason = e instanceof Error && e.message === BUSY ? BUSY : '发送前同步未完成，请检查历史同步状态并重试。'
+        const msg = e instanceof Error ? e.message : ''
+        const reason = msg === BUSY ? BUSY
+          : /^(?:未能确认上次续接，保留同步位置|续聊恢复：未能安全匹配回合) \[[A-Z_]+\]$/.test(msg)
+            ? msg + '。未发送消息，请在历史导入中查看增量同步状态。'
+            : '发送前同步未完成，请检查历史同步状态并重试。'
         throw new RemoteError('session/agent-busy', reason, { reason })
       }
     }

@@ -14,7 +14,7 @@ import { historySession, inspectHistorySession, appendHistoryPage, historyMessag
 import type { CodingNsNativeSessionBridge } from '../native-session-bridge.js'
 import type { CodingNsCliAdapterRegistry } from './registry.js'
 import type { HistoryAgent, HistoryImportResult, HistorySyncJob } from '../../shared/contracts/history-import.js'
-import { planInterruptedCodexSync, verifiedQuotaTurn } from './history-recovery.js'
+import { onlyThreadSettings, planInterruptedCodexSync, verifiedQuotaTurn } from './history-recovery.js'
 import { checkWriter } from './history-preflight.js'
 
 interface Saved { key: string; source: string; target: string | null; offset: number; identity: string; prefix: string; prefixLength: number; complete: number; bytes: number; dirty: number }
@@ -548,7 +548,8 @@ export class HistoryImportService {
         }
         if (!succeeded) {
           if (!sameHistoryLayout(previous, source)) return
-          if (snapshot.size !== saved.offset && (source.agent !== 'codex' ||
+          if (snapshot.size !== saved.offset && !await onlyThreadSettings(source, snapshot, saved.offset, this.lifetime.signal)
+            && (source.agent !== 'codex' ||
             !await verifiedQuotaTurn(source, snapshot, saved.offset, historySession(this.native?.get(target)), this.lifetime.signal))) return
         }
         // A failed startup that left the complete transcript untouched is safe

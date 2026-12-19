@@ -64,12 +64,31 @@ function interruptedTurn(session: HistorySession): { endedAt: number; userText: 
   }
 }
 
+// A cancelled startup can persist settings without opening a native turn.
+// Call only after verifying the existing prefix, identity and layout.
+export async function onlyThreadSettings(
+  source: Transcript, snapshot: HistorySnapshot, offset: number, signal: AbortSignal,
+): Promise<boolean> {
+  const head = snapshot.spans.at(-1)
+  if (source.agent !== 'codex' || !head || offset < head.start || offset >= snapshot.size
+    || snapshot.size - offset > 1024 * 1024) return false
+  const raw = await readLines(head.file, offset - head.start, undefined, signal)
+  return !raw.partial && raw.stamp === head.stamp && raw.offset === head.size && raw.lines.length > 0
+    && raw.lines.every(({ value }) => value.type === 'event_msg'
+      && value.payload?.type === 'thread_settings_applied' && value.payload.thread_id === source.providerSessionId)
+}
+
 export async function planInterruptedCodexSync(
   reader: NativeHistoryReader, previous: Transcript, source: Transcript, snapshot: HistorySnapshot,
   saved: Checkpoint, session: HistorySession, known: ReadonlyMap<string, string>, displayed: ReadonlyMap<string, {text: string; role: string}>,
   signal: AbortSignal,
 ): Promise<{ page: HistoryPage; skipId?: string }> {
   const refuse = () => new Error('上次原生续接中断，现有记录不足以安全核对；已保留导入进度')
+  if (saved.offset > 0 && saved.prefixLength === saved.offset && snapshot.identity === saved.identity
+    && sameHistoryLayout(previous, source) && await onlyThreadSettings(source, snapshot, saved.offset, signal)
+    && await reader.prefix(snapshot, saved.offset, signal) === saved.prefix) {
+    return { page: { offset: snapshot.size, size: snapshot.size, identity: snapshot.identity, stamp: snapshot.stamp, partial: false, messages: [] } }
+  }
   const failureTurn = recoverableTurn(session)
   if (failureTurn && source.agent === 'codex') {
     if (!sameHistoryLayout(previous, source) || snapshot.identity !== saved.identity) throw new Error('续聊恢复：日志布局已改变 [Q_LAYOUT]')
