@@ -25,7 +25,7 @@ export function hasNativeStepNoticeInput(
   for (let index = messages.length - 1; index >= 0; index--) {
     const message = messages[index]!
     if (isInjectedStepNotice(message)) return idPrefix === undefined || message.id?.startsWith(idPrefix) === true
-    if (isHumanUserMessage(message)) return false
+    if (isHumanUserMessage(message) || (message.role === 'user' && message.source?.kind === 'goal')) return false
   }
   return false
 }

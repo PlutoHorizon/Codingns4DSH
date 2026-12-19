@@ -218,6 +218,8 @@ const quotaError = /^(?:you['’]ve hit your usage limit\b|usage_limit_reached\b
 // specific errors, never through an unrelated successful or failed turn.
 function recoverableTurn(session: HistorySession) {
   let aborted = false
+  let providerError: string | undefined
+  let goal = false
   let end: number | undefined, turn: number | undefined, prompt: string | undefined
   for (let i = session.seq - 1; i >= 0; i--) {
     const event = session.eventAt(i)
@@ -231,17 +233,38 @@ function recoverableTurn(session: HistorySession) {
         if (reason?.kind !== 'error' || reason.error?.code !== 'PROVIDER_ERROR') return
         const message = reason.error.message
         if (message === '请先完成历史导入/同步，再继续原生会话' || message === '另一导入会话正在续接或保存，请稍后发送') continue
-        if (!quotaError.test(message)) return
+        if (!quotaError.test(message)) {
+          if (typeof message !== 'string' || !/^unexpected status 5\d\d\b/i.test(message)) return
+          providerError = message
+        }
       }
       end = event.time
       turn = data.turn
-    } else if (end !== undefined && event.type === 'user/message' && data?.source?.kind === 'user') {
+    } else if (end !== undefined && event.type === 'user/message' && ['user','goal'].includes(data?.source?.kind)) {
+      goal = data.source.kind === 'goal'
       if (prompt || !Array.isArray(data.content) || !data.content.every((p: any) => p?.type === 'text' && typeof p.text === 'string')) return
       prompt = data.content.map((p: {text: string}) => p.text).join('\n\n').trim()
       if (!prompt) return
     } else if (end !== undefined && event.type === 'turn/start') {
       if (!prompt || data?.turn !== turn || typeof event.time !== 'number' || !(event.time <= end)) return
-      return { start: event.time, end, prompt, aborted }
+      // Legacy adapters skipped goal input and reused the previous injected step.
+      // Only allow that exact control message for a proven failed native request.
+      let legacyStep: string | undefined
+      if (goal && providerError) {
+        for (let j=i-1; j>=0; j--) {
+          const prev=session.eventAt(j)
+          if (prev?.type === 'turn/start') break
+          if (prev?.type !== 'user/message') continue
+          const m=prev.data
+          if (m?.source?.kind === 'user' || m?.source?.kind === 'goal') break
+          if (m?.source?.kind !== 'model-selection' || m.source.form !== 'notice' ||
+              !m.id?.startsWith('codingns-external-step-')) continue
+          if (Array.isArray(m.content) && m.content.every((part:any)=>part.type==='text' && typeof part.text==='string'))
+            legacyStep=m.content.map((part:{text:string})=>part.text).join('\n').trim()
+          break
+        }
+      }
+      return { start: event.time, end, prompt, aborted, providerError, legacyStep }
     }
   }
 }
@@ -290,14 +313,17 @@ async function verifiedBoundary(
         if (p?.type === 'task_complete' || p?.type === 'turn_aborted' ||
             (p?.type === 'error' && (quotaError.test(p.message) || p.codex_error_info === 'usage_limit_exceeded'))) {
           if (!id || !matched || (p.type !== 'error' && p.turn_id !== id)) return 'Q_TERM'
+          if (failure.providerError && (p.type !== 'task_complete' || p.error?.message !== failure.providerError ||
+            p.last_agent_message || Math.abs(time - failure.end) > 2000)) return 'Q_ERROR'
           if (failure.aborted && (p.type !== 'turn_aborted' || Math.abs(time - failure.end) > 2000)) return 'Q_TERM'
           terminal = true
         }
       }
       for (const message of decodeRecord('codex', value, start)) {
         if (terminal) return 'Q_AFTER'
+        if (failure.providerError && message.role !== 'user') return 'Q_OUTPUT'
         if (message.role !== 'user' || isHistoryContext(message.text)) continue
-        if (!id || matched || message.text.trim() !== failure.prompt) return 'Q_USER'
+        if (!id || matched || (message.text.trim() !== failure.prompt && message.text.trim() !== failure.legacyStep)) return 'Q_USER'
         matched = true
       }
     }

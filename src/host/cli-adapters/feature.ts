@@ -3083,6 +3083,13 @@ function extractTurnInput(
   }
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index]
+    // A goal continuation starts a fresh turn, even after a tool-step notice.
+    if (message?.role === 'user' && message.source?.kind === 'goal') {
+      const prompt = extractText(message.content)
+      if (!prompt) throw new Error('目标内容为空，已停止发送')
+      return { prompt, translationPrompt: prompt, untranslatedPrompt: '', attachments: [], credentialCarriers: [],
+        translatePrompt: false, messages: stripCredentialCarriers(messages), priorMessages: [], stepContinuation: false }
+    }
     if (message !== undefined && isInjectedStepNotice(message)) {
       const prompt = extractText(message.content)
       return { prompt, translationPrompt: prompt, untranslatedPrompt: '', attachments: [], credentialCarriers: [], translatePrompt: false, messages: stripCredentialCarriers(messages), priorMessages: [], stepContinuation: true }

@@ -134,3 +134,30 @@ test('cancel before task start accepts only complete settings for this thread',a
  saved.prefix='changed'
  await assert.rejects(run())
 })
+
+test('failed goal with an exact native 502 terminal recovers without replay, including legacy prompts',async t=>{
+ const root=await realpath(await mkdtemp(join(tmpdir(),'goal-')))
+ t.after(()=>rm(root,{recursive:true,force:true}))
+ const reader=new NativeHistoryReader({codex:root})
+ const file=join(root,'head.jsonl'),source={agent:'codex',file,root,providerSessionId:'test'}
+ const prefix=lines([msg('previous')])
+ await writeFile(file,prefix)
+ const snap=await reader.snapshot(source)
+ const saved={key:'test',bytes:12,offset:snap.size,identity:snap.identity,prefixLength:snap.size,prefix:await reader.prefix(snap,snap.size)}
+ const time=Date.parse('2026-01-02'),error='unexpected status 502 Bad Gateway: synthetic'
+ const end=message=>({type:'turn/end',time:time+100,data:{turn:2,reason:{kind:'error',error:{code:'PROVIDER_ERROR',message}}}})
+ const events=[{type:'user/message',data:{id:'codingns-external-step-1',source:{kind:'model-selection',form:'notice'},content:[{type:'text',text:'old step'}]}},
+ {type:'turn/start',time,data:{turn:2}},{type:'user/message',data:{source:{kind:'goal'},content:[{type:'text',text:'goal'}]}},
+ end(error),end('请先完成历史导入/同步，再继续原生会话')]
+ const session={seq:events.length,eventAt:i=>events[i]}
+ const run=async(prompt,extra={},output=[])=>{
+  await writeFile(file,prefix+lines([marker('task_started'),msg(prompt),...output,{type:'event_msg',payload:{type:'task_complete',turn_id:'one',error:{message:error},...extra}}]))
+  return planInterruptedCodexSync(reader,source,source,await reader.snapshot(source),saved,session,new Map(),new Map(),new AbortController().signal)
+ }
+ for(const prompt of ['old step','goal'])assert.deepEqual((await run(prompt)).page.messages,[])
+ await assert.rejects(run('other'))
+ await assert.rejects(run('goal',{error:null}))
+ await assert.rejects(run('goal',{turn_id:'two'}))
+ await assert.rejects(run('goal',{last_agent_message:'output'}))
+ await assert.rejects(run('goal',{},[{type:'response_item',payload:{type:'function_call',name:'tool'}}]))
+})

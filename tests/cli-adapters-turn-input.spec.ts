@@ -109,3 +109,14 @@ test('plugin-owned continuations still win over old human history and trailing m
     }
   } finally { await f.stop() }
 })
+
+test('a goal continuation overrides a stale tool-step notice without becoming a segmented turn', async () => {
+  const f = await fixture()
+  try {
+    const input = await f.send([human,
+      {role:'user',id:'codingns-external-step-1',source:{kind:'model-selection',form:'notice'},content:'old control'},
+      {role:'user',source:{kind:'goal'},content:[{type:'text',text:'current objective'}]},
+      {role:'user',source:{kind:'time-context'},content:'time'}])
+    assert.equal(input.prompt,'current objective')
+  } finally { await f.stop() }
+})
