@@ -109,3 +109,28 @@ test('user abort with blocked retry and late bookkeeping recovers to verified cu
  saved.prefix='invalid'
  await assert.rejects(run(),/Q_PREFIX/)
 })
+
+test('cancel before task start accepts only complete settings for this thread',async t=>{
+ const root=await realpath(await mkdtemp(join(tmpdir(),'settings-')))
+ t.after(()=>rm(root,{recursive:true,force:true}))
+ const reader=new NativeHistoryReader({codex:root}),file=join(root,'head.jsonl')
+ const source={agent:'codex',file,root,providerSessionId:'test'}
+ const head=lines([msg('previous')])
+ await writeFile(file,head)
+ const snap=await reader.snapshot(source)
+ const saved={offset:snap.size,identity:snap.identity,prefixLength:snap.size,prefix:await reader.prefix(snap,snap.size)}
+ const session={seq:2,eventAt:i=>i?{type:'user/message',data:{source:{kind:'dsh-rewind'}}}:{type:'turn/end',data:{reason:{kind:'error',error:{code:'ABORTED'}}}}}
+ const run=async()=>planInterruptedCodexSync(reader,source,source,await reader.snapshot(source),saved,session,new Map(),new Map(),new AbortController().signal)
+ const settings=lines([{type:'event_msg',payload:{type:'thread_settings_applied',thread_id:'test'}}])
+ await appendFile(file,settings)
+ const {page}=await run()
+ assert.equal(page.offset,Buffer.byteLength(head+settings))
+ assert.deepEqual(page.messages,[])
+ for(const bad of [settings.trim(),settings.replace('test','other'),settings+lines([msg('real input')]),settings+lines([marker('task_started')])]){
+   await writeFile(file,head+bad)
+   await assert.rejects(run())
+ }
+ await writeFile(file,head+settings)
+ saved.prefix='changed'
+ await assert.rejects(run())
+})
