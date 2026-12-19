@@ -1,4 +1,5 @@
 import { codexProjects } from './history-projects.js'
+import { compactBlock, createHandoff } from './codex-handoff.js'
 import { withHistoryFiles } from './history-files.js'
 import {runHistoryImport} from '../../shared/contracts/history-import-runner.js'
 import {randomUUID} from 'node:crypto'
@@ -213,6 +214,53 @@ export class HistoryImportService {
       return { sessions: rows, next: result.next, errors: result.errors }
     })
   }
+  /** User-triggered, unlike discovery and normal read-only history import. */
+  async compactNew(key: string, target: string, abort?: AbortSignal) {
+    const signal = AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(120000), ...(abort ? [abort] : [])])
+    const saved = this.saved(key)
+    if (!this.native || saved.target !== target || saved.dirty || this.liveTargets.has(target))
+      throw new Error('请先同步已绑定的空闲会话')
+    this.native.assertHistoryWritable?.()
+    const config = this.registry.getSession(target)
+    const prior = JSON.parse(saved.source) as Transcript
+    if (config.adapterId !== 'codex' || prior.agent !== 'codex' || !config.providerSessionId ||
+        prior.providerSessionId !== config.providerSessionId || prior.archived || prior.originalCwd || prior.subagent)
+      throw new Error('请选择已导入且未移动的 Codex 主会话')
+
+    // Hold the source writer lease, but no ledger transaction, across the model call.
+    const lease = this.acquireLease(key)
+    try {
+      const source = await this.reader.resolve(prior, signal)
+      const block = await compactBlock(source.file, () => this.registry.compact(target, source.cwd, signal), signal)
+      if (this.registry.getSession(target).providerSessionId !== source.providerSessionId)
+        throw new Error('原会话绑定已变化，请刷新')
+      const child = await createHandoff(source, block, config.modelId, signal)
+      try {
+        // Inspect the exact new rollout. A paginated discovery can miss a thread without a first turn.
+        const row = await this.reader.inspect('codex', child.path)
+        if (!row || row.providerSessionId !== child.id || row.cwd !== source.cwd || row.key === key)
+          throw new Error('新会话目录或标识不匹配')
+        await this.exclusive(row.key, async () => {
+          this.database().prepare('INSERT OR IGNORE INTO sources(key,source) VALUES(?,?)')
+            .run(row.key, JSON.stringify({ ...row, title: child.title }))
+        })
+        const result = await this.sync(row.key, undefined, signal)
+        const bound = this.registry.getSession(result.sessionId)
+        if (result.sessionId === target || bound.providerSessionId !== child.id)
+          throw new Error('新会话绑定失败')
+        this.registry.setSession(result.sessionId, {
+          ...bound,
+          ...(config.modelId ? { modelId: config.modelId } : {}),
+          ...(config.effortId ? { effortId: config.effortId } : {}),
+        }, { rememberPreference: false, inheritSelection: false, historyImport: true })
+        await this.registry.flushSessionBindings()
+        return result
+      } catch (error) {
+        throw new Error('Codex 已创建 ' + child.id + '，请先核对历史列表，避免重复创建', { cause: error })
+      }
+    } finally { lease.close() }
+  }
+
   async sync(key: string, requestedTarget: string | undefined, signal?: AbortSignal, cursor: HistoryHashCursor = {}): Promise<HistoryImportResult> {
     signal = signal ? AbortSignal.any([signal,this.lifetime.signal]) : this.lifetime.signal
     if (this.liveTargets.has(this.saved(key).target ?? '')) throw new Error('导入会话正在续接或保存，请稍后同步')

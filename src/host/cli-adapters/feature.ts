@@ -673,6 +673,14 @@ export function createCliAdaptersFeature(options: {
             if(typeof id!=='string')throw new Error('无效同步任务')
             return historyImport.pauseJob(id)
           }
+          case 'history/compact-new': {
+            const key = asRecord(payload)?.key
+            if (typeof key !== 'string' || !/^[a-f0-9]{64}$/.test(key)) throw new Error('无效历史来源')
+            const result = await historyImport.compactNew(key, readSessionId(payload), signal)
+            selectExternalModelForSession(dshContext, result.sessionId, registry.getSession(result.sessionId))
+            await nativeSessions?.flush(result.sessionId)
+            return result
+          }
           case 'history/start': {
             const key=asRecord(payload)?.key
             if(typeof key!=='string'||key.length!==64)throw new Error('无效历史来源')
