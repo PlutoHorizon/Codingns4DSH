@@ -1,6 +1,8 @@
 import { fileURLToPath } from 'node:url'
 import { CONNECTOR_TOOLS, requestConnector } from './connector-tools.js'
+import { CUA_TOOLS, requestCua } from './cua-tools.js'
 import { AGENT_ROLE_TOOL_SCHEMAS } from '../../shared/contracts/agent-role.js'
+import { TERMINAL_BRIDGE_TOOL_SCHEMAS } from '../../shared/contracts/terminal-bridge.js'
 import { PEER_WORKSPACE_TOOL_SCHEMAS } from '../../shared/contracts/cross-host-agent.js'
 
 /** Minimal TypeBox surface used by Pi's custom-tool API. */
@@ -19,7 +21,10 @@ export interface PiTypeBoxApi {
 }
 
 export interface PiBridgeToolResult {
-  readonly content: readonly { readonly type: 'text'; readonly text: string }[]
+  readonly content: readonly (
+    | { readonly type: 'text'; readonly text: string }
+    | { readonly type: 'image'; readonly data: string; readonly mimeType: string }
+  )[]
   readonly details: undefined
   readonly isError?: boolean
 }
@@ -64,7 +69,9 @@ const BRIDGE_ENV_KEYS = [
   'CODINGNS_CLOUD_COMPUTER_ENABLED',
   'CODINGNS_PEER_WORKSPACE_ENABLED',
   'CODINGNS_AGENT_ROLES_ENABLED',
+  'CODINGNS_TERMINAL_ENABLED',
   'CODINGNS_CONNECTOR_TOKEN',
+  'CODINGNS_CUA_TOKEN',
   'CODINGNS_BRIDGE_URL',
   'CODINGNS_BRIDGE_TOKEN',
   'CODINGNS_DSH_SESSION_ID',
@@ -102,8 +109,10 @@ export function createPiBridgeExtension(
   const hasCloudComputer = environment.CODINGNS_CLOUD_COMPUTER_ENABLED === '1'
   const hasPeerWorkspace = environment.CODINGNS_PEER_WORKSPACE_ENABLED === '1'
   const hasAgentRoles = environment.CODINGNS_AGENT_ROLES_ENABLED === '1'
+  const hasTerminal = environment.CODINGNS_TERMINAL_ENABLED === '1'
   const connector = environment.CODINGNS_CONNECTOR_TOKEN
-  const hasSubagentBridge = environment.CODINGNS_SUBAGENT_BRIDGE === '1' || (!hasCloudComputer && !hasPeerWorkspace && !hasAgentRoles && !connector)
+  const cua = environment.CODINGNS_CUA_TOKEN
+  const hasSubagentBridge = environment.CODINGNS_SUBAGENT_BRIDGE === '1' || (!hasCloudComputer && !hasPeerWorkspace && !hasAgentRoles && !hasTerminal && !connector && !cua)
 
   if (typeof pi.registerTool !== 'function') {
     registerPiBridgeMcpServer(pi, environment)
@@ -162,10 +171,20 @@ export function createPiBridgeExtension(
   if (hasAgentRoles) {
     registerPiAgentRoleTools(pi, fetcher, baseUrl, teamToken || bridgeToken, sessionId, adapterId)
   }
+  if (hasTerminal) {
+    registerPiTerminalTools(pi, fetcher, baseUrl, teamToken || bridgeToken, sessionId, adapterId)
+  }
   if (connector) {
     for (const { name, description, inputSchema } of CONNECTOR_TOOLS) {
       pi.registerTool({ name, description, label: name, exposure: 'direct', parameters: inputSchema,
         execute: async (_, input, signal) => ({ ...await requestConnector(fetcher, baseUrl, connector, name, input, signal), details: undefined }),
+      })
+    }
+  }
+  if (cua) {
+    for (const { name, description, inputSchema } of CUA_TOOLS) {
+      pi.registerTool({ name, description, label: name, exposure: 'direct', parameters: inputSchema,
+        execute: async (_, input, signal) => ({ ...await requestCua(fetcher, baseUrl, cua, name, input, signal), details: undefined }),
       })
     }
   }
@@ -438,9 +457,9 @@ function registerPiCloudComputerTools(
     {
       name: 'computer_manage',
       label: 'Computer Manage',
-      description: 'Manage Cloud Computers, desktop sessions, exclusive session locks, and /workspace files.',
+      description: 'Manage Cloud Computers, desktop sessions, exclusive session locks, and /workspace files (use upload_file/download_file to transfer local files, binaries, or directories directly without Base64).',
       parameters: type.Object({
-        action: type.Union(['list_computers', 'list_sessions', 'create_session', 'lock_status', 'acquire_lock', 'release_lock', 'list_files', 'read_file', 'write_file'].map((a) => type.Literal(a))),
+        action: type.Union(['list_computers', 'list_sessions', 'create_session', 'lock_status', 'acquire_lock', 'release_lock', 'list_files', 'read_file', 'write_file', 'upload_file', 'download_file'].map((a) => type.Literal(a))),
         computerId: type.Optional(type.String()),
         desktopSessionId: type.Optional(type.String()),
         name: type.Optional(type.String()),
@@ -448,7 +467,10 @@ function registerPiCloudComputerTools(
         height: type.Optional(type.Number()),
         cwd: type.Optional(type.String()),
         path: type.Optional(type.String()),
+        localPath: type.Optional(type.String()),
         content: type.Optional(type.String()),
+        exclude: type.Optional(type.Array(type.String())),
+        overwrite: type.Optional(type.Boolean()),
         expectedRevision: type.Optional(type.Number()),
       }, { additionalProperties: false }),
     },
@@ -565,7 +587,7 @@ async function runCloudComputerTool(
     const response = await fetcher(`${baseUrl}/v1/cloud-computer`, {
       method: 'POST',
       headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ sessionId, adapterId, toolName, args: input, includeBase64: false }),
+      body: JSON.stringify({ sessionId, adapterId, toolName, args: input, localCwd: process.cwd(), includeBase64: false }),
       signal: boundedSignal(signal, DISPATCH_TIMEOUT_MS),
     })
     const payload = await readJsonRecord(response)
@@ -677,6 +699,57 @@ async function runAgentRoleTool(
     return toolResult(JSON.stringify(payload), false)
   } catch (error) {
     return toolResult(`Unable to connect to the DSH agent role bridge: ${error instanceof Error ? error.message : String(error)}`, true)
+  }
+}
+
+function registerPiTerminalTools(
+  pi: PiExtensionApi,
+  fetcher: typeof fetch,
+  baseUrl: string,
+  token: string,
+  sessionId: string,
+  adapterId: string,
+): void {
+  for (const schema of TERMINAL_BRIDGE_TOOL_SCHEMAS) {
+    pi.registerTool?.({
+      name: schema.name,
+      label: schema.name,
+      description: schema.description,
+      parameters: schema.parameters,
+      exposure: 'direct',
+      execute: async (_toolCallId, input, signal) =>
+        runTerminalTool(fetcher, baseUrl, token, sessionId, adapterId, schema.name, input, signal),
+    })
+  }
+}
+
+async function runTerminalTool(
+  fetcher: typeof fetch,
+  baseUrl: string,
+  token: string,
+  sessionId: string,
+  adapterId: string,
+  toolName: string,
+  input: Record<string, unknown>,
+  signal: AbortSignal | undefined,
+): Promise<PiBridgeToolResult> {
+  if (baseUrl === '' || token === '' || sessionId === '') {
+    return toolResult('The DSH terminal bridge is unavailable.', true)
+  }
+  try {
+    const response = await fetcher(`${baseUrl}/v1/terminal`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId, adapterId, toolName, args: input }),
+      signal: boundedSignal(signal, TEAM_TIMEOUT_MS),
+    })
+    const payload = await readJsonRecord(response)
+    if (!response.ok || payload?.ok !== true) {
+      return toolResult(JSON.stringify(payload ?? { ok: false, error: `HTTP ${String(response.status)}` }), true)
+    }
+    return toolResult(JSON.stringify(payload), false)
+  } catch (error) {
+    return toolResult(`Unable to connect to the DSH terminal bridge: ${error instanceof Error ? error.message : String(error)}`, true)
   }
 }
 

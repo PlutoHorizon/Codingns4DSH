@@ -1,4 +1,5 @@
 import { dshThemeColor } from './theme.js'
+import { isWorkspaceDecorationMutation } from './workspace-row-decoration.js'
 import { providerVisual } from './provider-icons.js'
 import { sessionAdapterId } from './session-adapter-cache.js'
 import type { NativeWorkspaceSnapshot } from './native-workspace-store.js'
@@ -23,6 +24,7 @@ interface RemoteWorkspaceApi {
 
 interface RemoteSessionApi {
   readonly list?: (request: { readonly cursor?: string }) => Promise<unknown>
+  readonly projections?: (request: { readonly sessionId: string }) => Promise<unknown>
   readonly follow?: (request: {
     readonly address: { readonly kind: 'session'; readonly sessionId: string }
     readonly maxMessages?: number
@@ -37,6 +39,7 @@ interface CodingNsRemote {
 export interface ArchivedSessionItem {
   readonly sessionId: string
   readonly title: string
+  readonly blank?: boolean
   readonly createdAt?: number
   readonly archivedAt: number
   readonly workspaceId?: string
@@ -61,6 +64,8 @@ export interface WorkspaceSessionArchiveDomOptions {
    * 因此有原生快照时以它为准。
    */
   readonly readNativeWorkspaceSnapshot?: () => NativeWorkspaceSnapshot | undefined
+  /** 读取 Host 本地记录的精确归档时间戳（sessionId -> epoch ms）；缺失或失败时平滑回退到 session.updatedAt。 */
+  readonly readArchiveTimestamps?: () => Promise<Readonly<Record<string, number>>> | Readonly<Record<string, number>>
   /** 会话取消归档成功后的通知；返回的 Promise 会在远端聚合同步完成后兑现。 */
   readonly onSessionUnarchived?: (sessionId: string) => void | Promise<void>
   /** DSH 语言运行时；归档入口、模态框和 Agent 兜底展示名都从它取词。 */
@@ -75,8 +80,9 @@ export interface WorkspaceSessionArchiveDomOptions {
 export async function loadWorkspaceArchivedSessions(
   remote: unknown,
   now: () => number = Date.now,
+  readArchiveTimestamps?: WorkspaceSessionArchiveDomOptions['readArchiveTimestamps'],
 ): Promise<ReadonlyMap<string, readonly ArchivedSessionItem[]>> {
-  return (await loadArchiveSnapshot(normalizeRemote(remote), now)).byWorkspace
+  return (await loadArchiveSnapshot(normalizeRemote(remote), now, undefined, true, readArchiveTimestamps)).byWorkspace
 }
 
 /**
@@ -98,6 +104,7 @@ export function startWorkspaceSessionArchiveDom(
   const adapterIdForSession = options.adapterIdForSession
     ?? ((sessionId: string): string => sessionAdapterId(sessionId) ?? 'dsh')
   const readNativeWorkspaceSnapshot = options.readNativeWorkspaceSnapshot
+  const readArchiveTimestamps = options.readArchiveTimestamps
   const onSessionUnarchived = options.onSessionUnarchived
   const isPendingDeletion = options.isPendingDeletion
   const onCancelPendingDeletion = options.onCancelPendingDeletion
@@ -106,13 +113,13 @@ export function startWorkspaceSessionArchiveDom(
   let loading: Promise<void> | undefined
   let snapshot: ArchiveSnapshot = emptyArchiveSnapshot()
 
-  const refreshData = async (): Promise<void> => {
+  const refreshData = async (force = false): Promise<void> => {
     if (disposed || remote.workspace?.follow === undefined || remote.session?.list === undefined) return
     if (loading !== undefined) {
       await loading
-      return
+      if (!force || disposed) return
     }
-    loading = loadArchiveSnapshot(remote, now, readNativeWorkspaceSnapshot).then((next) => {
+    loading = loadArchiveSnapshot(remote, now, readNativeWorkspaceSnapshot, false, readArchiveTimestamps).then((next) => {
       if (disposed) return
       snapshot = next
       scan()
@@ -164,7 +171,7 @@ export function startWorkspaceSessionArchiveDom(
         if (workspaceId !== undefined) expandedByWorkspace.set(workspaceId, header.getAttribute('aria-expanded') !== 'false')
       }
       const openModalFor = (workspaceId: string): (() => void) => () => {
-        void refreshData().then(() => openArchiveModal(snapshot.byWorkspace.get(workspaceId) ?? [], {
+        void refreshData(true).then(() => openArchiveModal(snapshot.byWorkspace.get(workspaceId) ?? [], {
           dom,
           remote,
           adapterIdForSession,
@@ -302,11 +309,15 @@ async function loadArchiveSnapshot(
   remote: CodingNsRemote,
   now: () => number,
   readNativeSnapshot?: () => NativeWorkspaceSnapshot | undefined,
+  resolveTitles = true,
+  readArchiveTimestamps?: WorkspaceSessionArchiveDomOptions['readArchiveTimestamps'],
 ): Promise<ArchiveSnapshot> {
-  const [workspaces, sessions] = await Promise.all([
+  const [workspaces, sessions, recordedArchiveTimestamps] = await Promise.all([
     readWorkspaceRecords(remote.workspace, readNativeSnapshot),
     readSessionList(remote.session),
+    loadRecordedArchiveTimestamps(readArchiveTimestamps),
   ])
+  const projectedTitles = resolveTitles ? await loadMissingSessionTitles(remote.session, sessions) : new Map<string, SessionTitleMetadata>()
   const byId = new Map(sessions.map((item) => [item.sessionId, item]))
   const result = new Map<string, ArchivedSessionItem[]>()
   for (const workspace of workspaces) {
@@ -314,11 +325,19 @@ async function loadArchiveSnapshot(
     for (const sessionId of workspace.archivedSessionIds) {
       const session = byId.get(sessionId)
       if (session === undefined || !belongsToWorkspace(session, workspace, workspaces)) continue
+      const recordedArchivedAt = recordedArchiveTimestamps.get(sessionId) ?? 0
       items.push({
         sessionId,
-        title: session.title,
+        title: projectedTitles.get(sessionId)?.title ?? session.title,
+        ...(projectedTitles.get(sessionId)?.blank === true || session.blank === true ? { blank: true } : {}),
         ...(session.createdAt === undefined ? {} : { createdAt: session.createdAt }),
-        archivedAt: session.archivedAt > 0 ? session.archivedAt : session.updatedAt > 0 ? session.updatedAt : now(),
+        archivedAt: recordedArchivedAt > 0
+          ? recordedArchivedAt
+          : session.archivedAt > 0
+            ? session.archivedAt
+            : session.updatedAt > 0
+              ? session.updatedAt
+              : now(),
         ...(workspace.workspaceId ? { workspaceId: workspace.workspaceId } : {}),
       })
     }
@@ -326,6 +345,26 @@ async function loadArchiveSnapshot(
     if (items.length > 0) result.set(workspace.workspaceId, items)
   }
   return { byWorkspace: result, workspaceIds: workspaces.map((workspace) => workspace.workspaceId) }
+}
+
+async function loadRecordedArchiveTimestamps(
+  reader: WorkspaceSessionArchiveDomOptions['readArchiveTimestamps'],
+): Promise<ReadonlyMap<string, number>> {
+  if (reader === undefined) return new Map()
+  try {
+    const raw = await reader()
+    const record = asRecord(raw)
+    if (record === undefined) return new Map()
+    const result = new Map<string, number>()
+    for (const [sessionId, timestamp] of Object.entries(record)) {
+      if (sessionId.trim() !== '' && typeof timestamp === 'number' && Number.isFinite(timestamp) && timestamp > 0) {
+        result.set(sessionId.trim(), Math.trunc(timestamp))
+      }
+    }
+    return result
+  } catch {
+    return new Map()
+  }
 }
 
 export interface WorkspaceRecord {
@@ -341,6 +380,7 @@ interface SessionRecord {
   readonly updatedAt: number
   readonly archivedAt: number
   readonly title: string
+  readonly blank?: boolean
   readonly createdAt?: number
   readonly cwd?: string
   readonly workspaceId?: string
@@ -403,9 +443,7 @@ async function readSessionList(api: RemoteSessionApi | undefined): Promise<Sessi
     const record = asRecord(item)
     const sessionId = readString(record?.sessionId)
     if (sessionId === undefined) return []
-    const projections = asRecord(record?.projections)
-    const values = asRecord(projections?.values)
-    const titleValue = values?.title
+    const titleValue = readSessionTitle(record)
     const cwd = readString(record?.cwd)
     const workspaceIdValue = readString(record?.workspaceId)
     const archivedAt = typeof record?.archivedAt === 'number' && Number.isFinite(record.archivedAt) ? record.archivedAt : 0
@@ -414,11 +452,112 @@ async function readSessionList(api: RemoteSessionApi | undefined): Promise<Sessi
       sessionId,
       updatedAt: typeof record?.updatedAt === 'number' && Number.isFinite(record.updatedAt) ? record.updatedAt : 0,
       archivedAt,
-      title: typeof titleValue === 'string' && titleValue.trim() ? titleValue.trim() : sessionId,
+      title: titleValue ?? sessionId,
+      ...(record?.blank === true ? { blank: true } : {}),
       ...(createdAt === undefined ? {} : { createdAt }),
       ...(cwd === undefined ? {} : { cwd }),
       ...(workspaceIdValue === undefined ? {} : { workspaceId: workspaceIdValue }),
     }]
+  })
+}
+
+/** 兼容不同 DSH 版本的 session/list 标题字段。 */
+function readSessionTitle(record: Record<string, any> | undefined): string | undefined {
+  const projections = asRecord(record?.projections)
+  const projected = readString(asRecord(projections?.values)?.title)
+    ?? readString(asRecord(record?.projectionValues)?.title)
+    ?? readString(record?.displayTitle)
+    ?? readString(record?.title)
+  return projected
+}
+
+/** 归档会话可能没有在 session/list 中加载 title，直接读取其持久化投影。 */
+interface SessionTitleMetadata {
+  readonly title?: string
+  readonly blank?: boolean
+}
+
+async function loadMissingSessionTitles(
+  api: RemoteSessionApi | undefined,
+  sessions: readonly Pick<SessionRecord, 'sessionId' | 'title'>[],
+): Promise<ReadonlyMap<string, SessionTitleMetadata>> {
+  const projections = api?.projections
+  if (projections === undefined) return new Map()
+  const missing = sessions.filter((session) => session.title === session.sessionId)
+  const result = new Map<string, SessionTitleMetadata>()
+  let nextIndex = 0
+  await Promise.all(Array.from({ length: Math.min(4, missing.length) }, async () => {
+    while (nextIndex < missing.length) {
+      const session = missing[nextIndex]
+      nextIndex += 1
+      if (session === undefined) continue
+      try {
+        const response = asRecord(unwrapRemoteValue(await withArchiveTimeout(projections({ sessionId: session.sessionId }), 2_000)))
+        const values = asRecord(response?.values)
+        const title = readString(values?.title) ?? readString(response?.title)
+        const blank = asRecord(values?.sessionListMetadata)?.blank === true
+        const follow = title === undefined && !blank ? await readSessionTitleFromFollow(api, session.sessionId) : undefined
+        if (title !== undefined || blank || follow !== undefined) {
+          result.set(session.sessionId, {
+            ...(title === undefined ? {} : { title }),
+            ...(blank ? { blank: true } : {}),
+            ...(follow === undefined ? {} : follow),
+          })
+        }
+      } catch {
+        // A missing projection must not prevent the rest of the archive list from rendering.
+      }
+    }
+  }))
+  return result
+}
+
+async function readSessionTitleFromFollow(api: RemoteSessionApi | undefined, sessionId: string): Promise<SessionTitleMetadata | undefined> {
+  if (api?.follow === undefined) return undefined
+  try {
+    const stream = await withArchiveTimeout(Promise.resolve(api.follow({
+      address: { kind: 'session', sessionId },
+      maxMessages: 1,
+    })), 2_000)
+    const iterator = stream[Symbol.asyncIterator]()
+    try {
+      const first = await withArchiveTimeout(iterator.next(), 2_000)
+      const frame = asRecord(first.value)
+      const projectionValues = asRecord(asRecord(frame?.projections)?.values)
+      const snapshotTitle = readString(projectionValues?.title)
+        ?? readString(asRecord(frame?.projections)?.title)
+      const snapshotBlank = asRecord(projectionValues?.sessionListMetadata)?.blank === true
+      if (snapshotTitle !== undefined || snapshotBlank) {
+        return {
+          ...(snapshotTitle === undefined ? {} : { title: snapshotTitle }),
+          ...(snapshotBlank ? { blank: true } : {}),
+        }
+      }
+      const records = Array.isArray(frame?.records) ? frame.records : []
+      for (let index = records.length - 1; index >= 0; index -= 1) {
+        const event = asRecord(asRecord(records[index])?.event)
+        if (event?.type !== 'session/title') continue
+        const title = readString(asRecord(event.data)?.title) ?? readString(event?.title)
+        if (title !== undefined) return { title }
+      }
+      return undefined
+    } finally {
+      await iterator.return?.()
+    }
+  } catch {
+    return undefined
+  }
+}
+
+function withArchiveTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  return Promise.race([
+    promise,
+    new Promise<T>((_, reject) => {
+      timer = setTimeout(() => reject(new Error('读取归档会话标题超时')), timeoutMs)
+    }),
+  ]).finally(() => {
+    if (timer !== undefined) clearTimeout(timer)
   })
 }
 
@@ -436,7 +575,14 @@ function isPathWithin(candidate: string, parent: string): boolean {
 }
 
 function findMoreSessionButtons(dom: Pick<Document, 'querySelectorAll'>): HTMLElement[] {
-  return [...dom.querySelectorAll<HTMLElement>('button')].filter(isMoreSessionButton)
+  const areas = dom.querySelectorAll<HTMLElement>('[data-sidebar-list-area]')
+  const roots = areas.length > 0 ? areas : dom.querySelectorAll<HTMLElement>('[role="tree"]')
+  if (roots.length === 0) return [...dom.querySelectorAll<HTMLElement>('button')].filter(isMoreSessionButton)
+  const buttons = new Set<HTMLElement>()
+  for (const root of roots) {
+    for (const button of root.querySelectorAll<HTMLElement>('button')) buttons.add(button)
+  }
+  return [...buttons].filter(isMoreSessionButton)
 }
 
 export function findWorkspaceHeaders(dom: Pick<Document, 'querySelectorAll'>): HTMLElement[] {
@@ -558,11 +704,13 @@ function hasRelevantArchiveMutation(mutations: readonly MutationRecord[]): boole
       }
       return true
     }
-    if (mutation.type !== 'childList') continue
+    if (mutation.type !== 'childList' || isWorkspaceDecorationMutation(mutation)) continue
     const target = isElementLike(mutation.target) ? mutation.target : (mutation.target as { parentElement?: Element | null } | null)?.parentElement ?? null
     if (target !== null && isInsideNonWorkspacePane(target)) continue
-    if (target !== null && isWorkspaceTreeContext(target)) return true
-    if (hasArchiveRelevantNodes(mutation.addedNodes) || hasArchiveRelevantNodes(mutation.removedNodes)) return true
+    const inRow = target?.closest?.('[role="treeitem"]') != null
+    if (!inRow && target !== null && isWorkspaceTreeContext(target)) return true
+    if (inRow && target?.tagName === 'BUTTON' && isMoreSessionButton(target)) return true
+    if (hasArchiveRelevantNodes(mutation.addedNodes, inRow) || hasArchiveRelevantNodes(mutation.removedNodes, inRow)) return true
   }
   return false
 }
@@ -585,15 +733,20 @@ function isWorkspaceTreeContext(element: Element): boolean {
   return element.closest('[role="tree"], [role="treeitem"]') !== null
 }
 
-function hasArchiveRelevantNodes(nodes: NodeList | readonly Node[] | undefined): boolean {
+function hasArchiveRelevantNodes(nodes: NodeList | readonly Node[] | undefined, inRow: boolean): boolean {
   if (nodes === undefined || nodes.length === 0) return false
-  for (const node of Array.from(nodes)) {
+  for (const node of nodes) {
     if (!isElementLike(node)) continue
     if (typeof node.getAttribute === 'function') {
       const role = node.getAttribute('role')
       if (role === 'tree' || role === 'treeitem' || node.getAttribute(WORKSPACE_SESSION_ARCHIVE_ATTRIBUTE) !== null) return true
     }
     if (node.tagName === 'BUTTON' && isMoreSessionButton(node)) return true
+    if (inRow) {
+      for (const button of node.querySelectorAll?.('button') ?? []) {
+        if (isMoreSessionButton(button)) return true
+      }
+    }
     if (typeof node.querySelector === 'function'
       && node.querySelector(`[role="tree"], [role="treeitem"], [${WORKSPACE_SESSION_ARCHIVE_ATTRIBUTE}]`) !== null) {
       return true
@@ -617,13 +770,12 @@ export function findWorkspaceContainer(
       continue
     }
     fallback = current
-    const hasMoreButton = [...current.querySelectorAll<HTMLElement>('button')].some((button) => {
-      return isMoreSessionButton(button) && (resolveId(button) === workspaceId || button === anchor)
-    })
-    const hasSessionRow = [...current.querySelectorAll<HTMLElement>('[role="treeitem"]')].some((row) => {
-      return row !== anchor && row.getAttribute('aria-expanded') === null
-    })
-    if (hasMoreButton || hasSessionRow) return current
+    for (const button of current.querySelectorAll<HTMLElement>('button')) {
+      if (isMoreSessionButton(button) && (button === anchor || resolveId(button) === workspaceId)) return current
+    }
+    for (const row of current.querySelectorAll<HTMLElement>('[role="treeitem"]')) {
+      if (row !== anchor && row.getAttribute('aria-expanded') === null) return current
+    }
     current = current.parentElement
   }
   return fallback
@@ -635,12 +787,13 @@ function containsForeignWorkspaceHeader(
   workspaceId: string,
   resolveId: (element: Element) => string | undefined,
 ): boolean {
-  return [...container.querySelectorAll<HTMLElement>('[role="treeitem"]')].some((row) => {
-    if (row === anchor || row.getAttribute('aria-expanded') === null) return false
+  for (const row of container.querySelectorAll<HTMLElement>('[role="treeitem"]')) {
+    if (row === anchor || row.getAttribute('aria-expanded') === null) continue
     const rowWorkspaceId = resolveId(row)
     // 未能解析的另一个工作区也不能被当成当前工作区的容器处理。
-    return rowWorkspaceId === undefined || rowWorkspaceId !== workspaceId
-  })
+    if (rowWorkspaceId === undefined || rowWorkspaceId !== workspaceId) return true
+  }
+  return false
 }
 
 function directChildFor(container: HTMLElement, descendant: HTMLElement): HTMLElement | null {
@@ -775,7 +928,7 @@ function openArchiveModal(
   const render = (): void => {
     list.replaceChildren()
     const keyword = search.value.trim().toLocaleLowerCase()
-    const filtered = displayItems.filter((item) => item.title.toLocaleLowerCase().includes(keyword))
+    const filtered = displayItems.filter((item) => archiveItemDisplayTitle(item, t).toLocaleLowerCase().includes(keyword))
     for (const item of filtered) list.appendChild(createArchiveRow(item, context))
     if (filtered.length === 0) {
       const empty = dom.createElement('p')
@@ -796,11 +949,20 @@ function openArchiveModal(
   dom.body.appendChild(overlay)
   render()
   search.focus()
-  void loadMissingSessionCreationTimes(items, context.remote.session).then((creationTimes) => {
-    if (creationTimes.size === 0 || dom.querySelector(`[${WORKSPACE_SESSION_ARCHIVE_MODAL_ATTRIBUTE}]`) !== overlay) return
+  void Promise.all([
+    loadMissingSessionCreationTimes(items, context.remote.session),
+    loadMissingSessionTitles(context.remote.session, items),
+  ]).then(([creationTimes, projectedTitles]) => {
+    if (creationTimes.size === 0 && projectedTitles.size === 0 || dom.querySelector(`[${WORKSPACE_SESSION_ARCHIVE_MODAL_ATTRIBUTE}]`) !== overlay) return
     displayItems = items.map((item) => {
       const createdAt = creationTimes.get(item.sessionId)
-      return item.createdAt !== undefined || createdAt === undefined ? item : { ...item, createdAt }
+      const metadata = projectedTitles.get(item.sessionId)
+      return {
+        ...item,
+        ...(item.createdAt !== undefined || createdAt === undefined ? {} : { createdAt }),
+        ...(metadata?.title === undefined ? {} : { title: metadata.title }),
+        ...(metadata?.blank === true ? { blank: true } : {}),
+      }
     })
     render()
   })
@@ -851,14 +1013,15 @@ function createArchiveRow(
 ): HTMLElement {
   const { dom, adapterIdForSession, t, isPendingDeletion, onCancelPendingDeletion, onChanged } = context
   const pendingDeletion = isPendingDeletion?.(item.sessionId) === true
+  const displayTitle = archiveItemDisplayTitle(item, t)
   const row = dom.createElement('div')
   Object.assign(row.style, { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', padding: '12px 0', borderBottom: '1px solid var(--dsw-alias-border-l1, rgba(0,0,0,.08))' })
   const content = dom.createElement('div')
   Object.assign(content.style, { minWidth: '0', flex: '1 1 auto', display: 'flex', flexDirection: 'column', gap: '4px' })
   // 移动端窄屏下第一行只保留标题，独占整行以避免被标签与时间挤压截断。
   const name = dom.createElement('strong')
-  name.textContent = item.title
-  name.title = item.title
+  name.textContent = displayTitle
+  name.title = displayTitle
   Object.assign(name.style, { minWidth: '0', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: '15px' })
   // Metadata wraps as needed so both timestamps remain readable on narrow screens.
   const meta = dom.createElement('div')
@@ -888,7 +1051,7 @@ function createArchiveRow(
     cancelBtn.addEventListener('click', async () => {
       cancelBtn.disabled = true
       cancelBtn.textContent = t('archive.processing')
-      const result = await onCancelPendingDeletion(item.sessionId, item.title)
+      const result = await onCancelPendingDeletion(item.sessionId, displayTitle)
       if (!result.cancelled) {
         cancelBtn.disabled = false
         cancelBtn.textContent = t('archive.cancelPendingDeletion')
@@ -908,6 +1071,10 @@ function createArchiveRow(
   const restore = createRestoreButton(item, row, context)
   row.append(content, restore)
   return row
+}
+
+function archiveItemDisplayTitle(item: ArchivedSessionItem, t: CodingNsTranslator): string {
+  return item.blank === true ? t('sessionDeletion.untitled') : item.title
 }
 
 function createPendingDeletionBadge(

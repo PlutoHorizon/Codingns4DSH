@@ -1,5 +1,7 @@
 import { DEFAULT_WORKSPACE_SESSION_ENHANCEMENT_SETTINGS, normalizeSubscriptionUsageSettings } from '../../shared/contracts/config.js'
 import { parseVirtualSessionId } from '../../shared/contracts/peer-host.js'
+import { debugWarn } from '../../shared/debug.js'
+import { callCodingNsRpcResult } from '../rpc-call.js'
 import {
   clearSessionAdapters,
   fetchSessionAdapters,
@@ -14,7 +16,7 @@ import { startWorkspaceSessionLogoDom, type WorkspaceSessionLogoDomController } 
 import { startWorkspaceSessionArchiveDom, type WorkspaceSessionArchiveDomController } from '../workspace-session-archive-dom.js'
 import { startWorkspaceSessionVisibilityDom, type WorkspaceSessionVisibilityDomController } from '../workspace-session-visibility-dom.js'
 import { WorkspaceSessionEnhancementPanel } from './workspace-session-enhancement-panel.js'
-import type { CodingNsClientFeatureModule } from './types.js'
+import type { CodingNsClientFeatureModule, CodingNsClientServices } from './types.js'
 import { registerSubscriptionSlot } from '../subscription-slot.js'
 import { registerQuickPhraseSlot } from '../quick-phrase-slot.js'
 import { startWorkspaceSessionRightbarDom, type WorkspaceSessionRightbarDomController } from '../workspace-session-rightbar-dom.js'
@@ -22,6 +24,7 @@ import { resolveCodingNsTranslator } from '../locale.js'
 import { registerSkillCommand } from '../skill-command.js'
 import { startSkillReferenceDom, type SkillReferenceDomController } from '../skill-reference-dom.js'
 import { startDesktopRefreshButton, type DesktopRefreshButtonController } from '../desktop-refresh-button.js'
+import { startWorkspaceSessionCleanupDom, type WorkspaceSessionCleanupDomController } from '../workspace-session-cleanup-dom.js'
 
 /** descriptor 的 label/description 只是词典缺失时的兜底，取内置中文词典。 */
 const fallbackT = resolveCodingNsTranslator()
@@ -66,6 +69,7 @@ export const workspaceSessionEnhancementFeature: CodingNsClientFeatureModule = {
     let skillReferenceDom: SkillReferenceDomController | undefined
     let sessionDeletionHandle: SessionDeletionControllerHandle | undefined
     let desktopRefreshButton: DesktopRefreshButtonController | undefined
+    let sessionCleanupDom: WorkspaceSessionCleanupDomController | undefined
     let lastSubscriptionUsageSignature: string | null = null
 
     const disableLogo = (): void => {
@@ -81,6 +85,7 @@ export const workspaceSessionEnhancementFeature: CodingNsClientFeatureModule = {
         archiveDom = startWorkspaceSessionArchiveDom({
           remote: context.services.remote,
           readNativeWorkspaceSnapshot: () => readNativeWorkspaceSnapshot(context.services.uiContext),
+          readArchiveTimestamps: () => fetchArchiveTimestamps(context.services.rpc),
           locale: context.services.locale,
           isPendingDeletion: (sessionId) => sessionDeletionHandle?.coordinator.isQueued(sessionId) ?? false,
           onCancelPendingDeletion: (sessionId, title) => sessionDeletionHandle?.coordinator.cancelQueuedBySessionId(sessionId, title)
@@ -193,6 +198,21 @@ export const workspaceSessionEnhancementFeature: CodingNsClientFeatureModule = {
       desktopRefreshButton?.dispose()
       desktopRefreshButton = undefined
     }
+    const enableSessionCleanupToolbar = (): void => {
+      if (sessionCleanupDom !== undefined) return
+      sessionCleanupDom = startWorkspaceSessionCleanupDom({
+        services: context.services,
+        onSessionsChanged: (removedIds) => {
+          for (const id of removedIds) removeSessionAdapter(id)
+          logoDom?.refresh()
+          archiveDom?.refresh()
+        },
+      })
+    }
+    const disableSessionCleanupToolbar = (): void => {
+      sessionCleanupDom?.dispose()
+      sessionCleanupDom = undefined
+    }
     const disposeAll = (): void => {
       disableLogo()
       archiveDom?.dispose()
@@ -204,6 +224,7 @@ export const workspaceSessionEnhancementFeature: CodingNsClientFeatureModule = {
       disableSkillQuickReference()
       disableSessionDeletion()
       disableDesktopRefreshButton()
+      disableSessionCleanupToolbar()
     }
     const enableLogo = (): void => {
       if (logoDom !== undefined) return
@@ -305,6 +326,7 @@ export const workspaceSessionEnhancementFeature: CodingNsClientFeatureModule = {
         ?? DEFAULT_WORKSPACE_SESSION_ENHANCEMENT_SETTINGS.showDesktopRefreshButton
       if (showDesktopRefreshButton) enableDesktopRefreshButton()
       else disableDesktopRefreshButton()
+      enableSessionCleanupToolbar()
       // 用量查询间隔变更后立即重挂 slot，让新间隔马上生效，而不是等下一次开关切换。
       const subscriptionUsageSignature = JSON.stringify(context.services.settings.getSnapshot().value?.subscriptionUsage ?? null)
       if (lastSubscriptionUsageSignature === null) {
@@ -324,4 +346,25 @@ export const workspaceSessionEnhancementFeature: CodingNsClientFeatureModule = {
     context.resources.add(disposeAll)
   },
   settingsPanel: WorkspaceSessionEnhancementPanel,
+}
+
+async function fetchArchiveTimestamps(
+  rpc: CodingNsClientServices['rpc'],
+): Promise<Readonly<Record<string, number>>> {
+  try {
+    const result = await callCodingNsRpcResult(rpc, 'archiveTimestamps/list', {}, AbortSignal.timeout(5_000))
+    if (!result.ok) {
+      debugWarn('codingns4dsh: archive timestamps rpc returned error', { error: result.error })
+      return {}
+    }
+    if (typeof result.value !== 'object' || result.value === null || Array.isArray(result.value)) {
+      return {}
+    }
+    return result.value as Readonly<Record<string, number>>
+  } catch (error) {
+    debugWarn('codingns4dsh: archive timestamps rpc failed', {
+      error: error instanceof Error ? error.message : String(error),
+    })
+    return {}
+  }
 }

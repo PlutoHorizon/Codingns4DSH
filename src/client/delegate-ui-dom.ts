@@ -189,7 +189,7 @@ export function startDelegateUiDom(options: DelegateUiDomOptions): DelegateUiDom
   }
   requestRefresh = scheduleFullScan
 
-  const onMutations = (records: MutationRecord[]): void => {
+  const onMutations = (records: MutationRecord[] = []): void => {
     if (disposed) return
     if (records.length === 0) return scheduleFullScan()
     const menuSelectors = [MENU_LISTBOX_SELECTOR, MENU_OPTION_SELECTOR]
@@ -197,24 +197,65 @@ export function startDelegateUiDom(options: DelegateUiDomOptions): DelegateUiDom
     const timelineSelectors = [TIMELINE_USER_ROW_SELECTOR]
     if (activeProxies.some((proxy) => proxy.isConnected === false || proxy.parentNode === null)) needsMenu = true
     for (const record of records) {
-      if (record.type === 'attributes' && record.attributeName === 'aria-selected') needsMenu = true
-      if (closestDelegateNode(record.target, menuSelectors) !== null) needsMenu = true
-      if (closestDelegateNode(record.target, chipSelectors) !== null) needsChips = true
-      if (closestDelegateNode(record.target, timelineSelectors) !== null) needsTimeline = true
+      if (needsMenu && needsChips && needsTimeline) break
+      const node = record.target
+      const target = node.nodeType != null && node.nodeType !== 1 ? node.parentElement : node as Element
+      if (record.type === 'attributes') {
+        if (needsMenu || record.attributeName !== 'aria-selected') continue
+        if (target?.closest?.('[data-sidebar-list-area], [role="tree"], [role="treeitem"], [data-chat-flow-kind], [class*="assistantRow"], [class*="userRow"]') != null
+          || target?.matches?.('[role="treeitem"]')) continue
+        needsMenu = (typeof target?.matches !== 'function' && typeof target?.closest !== 'function')
+          || closestDelegateNode(target, menuSelectors) !== null
+        continue
+      }
+      // 用户行和提交回显仍需投影委派指令。
+      if (target?.closest?.('[data-chat-flow-kind="assistant"], [class*="assistantRow"], [data-sidebar-list-area], [role="tree"]') != null) continue
+      if (target) {
+        needsMenu ||= closestDelegateNode(target, menuSelectors) !== null
+        needsChips ||= closestDelegateNode(target, chipSelectors) !== null
+        needsTimeline ||= closestDelegateNode(target, timelineSelectors) !== null
+      }
       for (const node of record.addedNodes ?? []) {
-        if (delegateSubtreeTouches(node, menuSelectors)) needsMenu = true
-        if (delegateSubtreeTouches(node, chipSelectors)) needsChips = true
-        if (delegateSubtreeTouches(node, timelineSelectors)) needsTimeline = true
+        if (needsMenu && needsChips && needsTimeline) break
+        needsMenu ||= delegateSubtreeTouches(node, menuSelectors)
+        needsChips ||= delegateSubtreeTouches(node, chipSelectors)
+        needsTimeline ||= delegateSubtreeTouches(node, timelineSelectors)
       }
       for (const node of record.removedNodes ?? []) {
-        if (delegateSubtreeTouches(node, menuSelectors)) needsMenu = true
-        if (delegateSubtreeTouches(node, timelineSelectors)) needsTimeline = true
+        if (needsMenu && needsTimeline) break
+        needsMenu ||= delegateSubtreeTouches(node, menuSelectors)
+        needsTimeline ||= delegateSubtreeTouches(node, timelineSelectors)
       }
     }
     if (needsMenu || needsChips || needsTimeline) scheduleScan()
   }
 
   if (dom !== undefined) installDelegateUiStyles(dom)
+  const onPopupKeyDown = (event: KeyboardEvent): void => {
+    if (disposed || dom === undefined || event.defaultPrevented || event.isComposing || event.keyCode === 229) return
+    if (dom.querySelector('[data-codingns-delegate-hash-popup]') !== null) return
+    const search = findDelegatePopupSearch(dom, options.popupPlaceholder())
+    if (search === undefined) return
+    const card = search.parentElement ?? (search.parentNode as Element | null)
+    if (card === null) return
+    // 焦点已在弹层内部时，交由 DSH 原生 PopupSelectView.onKeyDown 直接处理，避免重复触发。
+    if (containsEventTarget(card, event.target)) return
+    if (event.key === 'Escape') {
+      if (event.ctrlKey || event.metaKey || event.altKey) return
+      event.preventDefault()
+      event.stopPropagation()
+      dispatchKeyLike(search, 'Escape')
+      return
+    }
+    if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return
+    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp' && event.key !== 'Enter') return
+    if (isUnrelatedPopupKeyTarget(event.target)) return
+    event.preventDefault()
+    event.stopPropagation()
+    if (event.key === 'Enter' && event.repeat) return
+    dispatchKeyLike(search, event.key)
+  }
+  dom?.addEventListener?.('keydown', onPopupKeyDown, true)
   // 菜单行只在悬停/方向键变化时改写 aria-selected（结构不变），因此必须观察属性才能
   // 把高亮同步到克隆行；扫描期间的自我触发由 scan() 里的断开-重连兜住。
   observer = dom === undefined || Observer === undefined ? undefined : new Observer(onMutations)
@@ -227,6 +268,7 @@ export function startDelegateUiDom(options: DelegateUiDomOptions): DelegateUiDom
       if (disposed) return
       disposed = true
       observer?.disconnect()
+      dom?.removeEventListener?.('keydown', onPopupKeyDown, true)
       stopMenuOrder?.()
       activeProxies = []
       if (requestRefresh === scheduleFullScan) requestRefresh = undefined
@@ -252,6 +294,7 @@ function closestDelegateNode(node: Node, selectors: readonly string[]): Element 
 }
 
 function delegateSubtreeTouches(node: Node, selectors: readonly string[]): boolean {
+  if (node.nodeType != null && node.nodeType !== 1) return false
   const element = node as Element
   return selectors.some((selector) => (typeof element.matches === 'function' && element.matches(selector))
     || (typeof element.querySelector === 'function' && element.querySelector(selector) !== null))
@@ -639,6 +682,52 @@ function buildTimelineChip(
   text.textContent = `@${label}`
   chip.append(text)
   return chip
+}
+
+/** 通过插件自己的搜索占位符定位 `/委派` 弹层的搜索框（含加载中、就绪与失败态）。 */
+function findDelegatePopupSearch(dom: Document, placeholder: string): Element | undefined {
+  if (placeholder === '') return undefined
+  for (const input of dom.querySelectorAll('input')) {
+    if (input.getAttribute('placeholder') !== placeholder) continue
+    if (input.closest?.('[data-composer-overlay]') !== null && input.closest?.('[data-composer-overlay]') !== undefined) {
+      return input
+    }
+    const card = input.parentElement ?? (input.parentNode as Element | null)
+    if (card?.querySelector?.(MENU_LISTBOX_SELECTOR) !== null && card?.querySelector?.(MENU_LISTBOX_SELECTOR) !== undefined) {
+      return input
+    }
+  }
+  return undefined
+}
+
+function containsEventTarget(container: Element, target: EventTarget | null): boolean {
+  if (target === null || target === undefined) return false
+  if (container === target) return true
+  if (typeof container.contains === 'function' && typeof Node !== 'undefined' && target instanceof Node) {
+    return container.contains(target)
+  }
+  let current = (target as { parentNode?: unknown }).parentNode
+  while (current !== null && current !== undefined) {
+    if (current === container) return true
+    current = (current as { parentNode?: unknown }).parentNode
+  }
+  return false
+}
+
+function isUnrelatedPopupKeyTarget(target: EventTarget | null): boolean {
+  if (target === null || target === undefined || !(target instanceof Element)) return false
+  if (target.closest('[data-composer-card]') !== null) return false
+  return target.closest('input, textarea, select, [contenteditable="true"], [role="textbox"], [role="dialog"], [aria-modal="true"]') !== null
+}
+
+/** 在 `/委派` 弹层搜索框上派发可冒泡 keydown，复用 DSH 原生 PopupSelectView 的键盘处理。 */
+function dispatchKeyLike(target: Element, key: string): void {
+  const view = (target.ownerDocument as (Document & { defaultView?: Window | null }) | null | undefined)?.defaultView
+  const KeyboardEventCtor = view?.KeyboardEvent ?? (typeof KeyboardEvent === 'undefined' ? undefined : KeyboardEvent)
+  const event = KeyboardEventCtor === undefined
+    ? Object.assign(new Event('keydown', { bubbles: true, cancelable: true }), { key })
+    : new KeyboardEventCtor('keydown', { key, bubbles: true, cancelable: true })
+  target.dispatchEvent(event)
 }
 
 /** 通过插件自己的搜索占位符识别委派弹层，避免影响其它 popupSelect 命令。 */

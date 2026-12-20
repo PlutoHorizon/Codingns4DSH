@@ -1,6 +1,6 @@
 import { historySession, inspectHistorySession } from './history-native-projection.js'
 
-const verifiedHosts = ['0.3.0-rc.1', '0.3.0-rc.2', '0.3.0-rc.3']
+const verifiedHosts = ['0.3.0-rc.1', '0.3.0-rc.2', '0.3.0-rc.3', '0.3.0-rc.4']
 
 export function assertHistoryHost(version: string | undefined): void {
   if (!version || !verifiedHosts.includes(version)) {
@@ -9,7 +9,7 @@ export function assertHistoryHost(version: string | undefined): void {
 }
 
 /**
- * DSH 0.3.0-rc.1 through 0.3.0-rc.3 have no public transcript-admission API. runMaintenance owns
+ * DSH 0.3.0-rc.1 through 0.3.0-rc.4 have no public transcript-admission API. runMaintenance owns
  * idle admission, but its cached lastTurn does not follow externally appended
  * turn events. This deliberately version-pinned compatibility seam is the ONLY
  * internal-field access: reconcile the reserved maintenance object's counter

@@ -2,7 +2,7 @@
 
 # CodingNS for DeepSeek Harness
 
-**定制分支 history.16** · [合并记录和构建方式](docs/history-16.md) · 本版请从源码构建。npm 徽章指向上游。
+**定制分支 history.24** · [合并记录和构建方式](docs/history-24.md) · 本版请从源码构建。npm 徽章指向上游。
 
 **在 DSH 中使用 17 种编程 Agent、管理项目与多台 Host，并随时远程访问工作台。**
 
@@ -13,9 +13,9 @@
 
 **简体中文** · [English](README.en.md)
 
-**预发布版 `@jingyi0605/codingns4dsh@0.3.0-rc.2-history.23`** · DSH 最低版本 **`0.2.2-alpha.2`**（临时 Stage0 已验证 `0.2.2-rc.5` 和 `0.3.0-rc.3`；更新版本仅告警）· Node **`>= 24.9`** · macOS / Linux / Windows
+**预发布版 `@jingyi0605/codingns4dsh@0.3.0-rc.5-history.24`** · DSH 最低版本 **`0.2.2-alpha.2`**（临时 Stage0 已验证 `0.2.2-rc.5` 和 `0.3.0-rc.4`；更新版本仅告警）· Node **`>= 24.9`** · macOS / Linux / Windows
 
-本次验证使用 macOS 上两个隔离的 Stage0 Profile。`0.3.0-rc.3` 的 npm CLI 需用同一上游 tag 的 Cordis 组件才能启动；正式 Stage0 未切换。范围与限制见 [临时 Stage0 验收记录](docs/开发记录/20261122-DSH-0.2.3临时Stage0验收.md)。
+本次验证使用 macOS 上两个隔离的 Stage0 Profile。`0.3.0-rc.4` 的 npm CLI 需用同一上游 tag 的 Cordis 组件才能启动；正式 Stage0 未切换。范围与限制见 [临时 Stage0 验收记录](docs/开发记录/20261122-DSH-0.2.3临时Stage0验收.md)。
 
 **[GitHub](https://github.com/jingyi0605/Codingns4DSH)** · **[npm](https://www.npmjs.com/package/@jingyi0605/codingns4dsh)** · **QQ 群 1092985965** · **[微信群 / QQ 群二维码](#交流群)**
 
@@ -105,7 +105,7 @@ Agent、终端和项目文件在运行 DSH 的电脑（Host）上处理；浏览
 | **Kiro CLI** | 权限确认、提问、思考强度 | CodexHost 上游贡献者：[gy212](https://github.com/gy212)<br>首次适配 [79675cd](https://github.com/BytePioneer-AI/codex-host/commit/79675cdbfdc042eb37a849c3eb1539e9efc40a0d) |
 | **Qoder** | 权限确认、提问、思考强度 | CodexHost 上游贡献者：[gy212](https://github.com/gy212)、[BytePioneer-AI（ChongWen）](https://github.com/BytePioneer-AI)<br>PR #289 合并 [8926130](https://github.com/BytePioneer-AI/codex-host/commit/8926130af1426a467747b66d8d2dbf68f7764a7b) |
 | **Qoder CN** | 权限确认、提问、思考强度 | CodexHost 上游贡献者：[gy212](https://github.com/gy212)、[BytePioneer-AI（ChongWen）](https://github.com/BytePioneer-AI)<br>PR #289 合并 [8926130](https://github.com/BytePioneer-AI/codex-host/commit/8926130af1426a467747b66d8d2dbf68f7764a7b) |
-| **Antigravity** | 会话续接、工具调用、思考强度、原生工具审批 | agy 支持「默认」「自动接受编辑」「自动审查」「规划」和「完全访问」。新建普通 agy 会话自动沿用上次选择。完全访问会免确认执行命令和文件操作。<br>CodexHost 上游贡献者：[gy212](https://github.com/gy212)<br>首次适配 [ed4e785](https://github.com/BytePioneer-AI/codex-host/commit/ed4e785116642eafc08e4186e92e83f3816c7765) |
+| **Antigravity** | 会话续接、工具调用、思考强度、原生工具审批 | agy 支持「默认」「自动接受编辑」「规划」和「完全访问」。新建普通 agy 会话自动沿用上次选择。完全访问会免确认执行命令和文件操作。<br>CodexHost 上游贡献者：[gy212](https://github.com/gy212)<br>首次适配 [ed4e785](https://github.com/BytePioneer-AI/codex-host/commit/ed4e785116642eafc08e4186e92e83f3816c7765) |
 
 另有 **豆包 App**（实验性）：直接连接已安装并登录的豆包桌面应用，支持快速对话、专家思考、云端工作任务和续聊。目前只在 macOS 上完成实测，Windows 尚待验收；暂不支持附件上传和用量查询。
 
@@ -131,8 +131,6 @@ ZCode 模型菜单区分个人／团队 Coding Plan 与 Start Plan，同名模�
 - **会话分叉**：Pi、Codex、Claude Code 和 Command Code 支持从某一轮分叉出新会话。
 
 在 DSH `>=0.2.1-rc.5` 中，Codex 和 Claude Code 会话可在空闲时执行 `/compact`（不带参数），压缩对应 Agent 已建立的原生会话。Codex 等待原生压缩完成通知；Claude Code 恢复原会话执行原生命令，并区分实际压缩与“消息不足”等未压缩结果。命令不会新建对话、提交普通总结提示或替换 DSH 展示的历史。内置 DSH Agent 继续使用 DSH 自身的压缩机制；其他外部 Agent 尚未通过此入口接入原生压缩。
-
-在「历史会话 → 同步已导入会话」中，空闲且已绑定的 Codex 主会话可选择「压缩并新建」。确认后将调用原生压缩（消耗模型额度），仅把新生成的加密压缩块带入同目录的新会话。原会话及其历史保留。单独存储的用户要求可能缺失，请核对后再继续工作。此操作依赖 Codex 的实验性 `thread/inject_items` 接口，不支持仅返回明文摘要的服务。
 
 <div align="center">
   <table>
@@ -315,12 +313,12 @@ DSH 原生会话的翻译默认关闭，可在会话模型选择菜单中开启�
 
 ## 安装
 
-**环境要求**：DSH `>=0.2.2-alpha.2`（已验证 `0.3.0-rc.3`；更高版本会显示未验证警告，但不阻止安装或运行）、Node.js `>=24.9`，并安装 pnpm。macOS/Linux 的持久终端还需要 tmux。
+**环境要求**：DSH `>=0.2.2-alpha.2`（已验证 `0.3.0-rc.4`；更高版本会显示未验证警告，但不阻止安装或运行）、Node.js `>=24.9`，并安装 pnpm。macOS/Linux 的持久终端还需要 tmux。
 
 ### 使用内置 Web 配置
 
 ```bash
-dsh plugin --profile web add @jingyi0605/codingns4dsh@0.3.0-rc.2-history.23
+dsh plugin --profile web add @jingyi0605/codingns4dsh@0.3.0-rc.5-history.24
 dsh web
 ```
 
@@ -330,7 +328,7 @@ dsh web
 
 ```bash
 dsh codingns --from-default-profile web --dump-config
-dsh plugin --profile codingns add @jingyi0605/codingns4dsh@0.3.0-rc.2-history.23
+dsh plugin --profile codingns add @jingyi0605/codingns4dsh@0.3.0-rc.5-history.24
 dsh codingns
 ```
 

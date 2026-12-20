@@ -109,6 +109,66 @@ test('归档摘要兼容 DSH RemoteResult 并优先使用工作区成员关系',
   }])
 })
 
+test('归档摘要兼容远端 session/list 的顶层标题字段', async () => {
+  const result = await loadWorkspaceArchivedSessions({
+    workspace: {
+      async *follow() {
+        yield { type: 'baseline', value: { items: [{ workspaceId: 'workspace-a', path: '/work/a', sessionIds: ['archived'] }], archivedSessionIds: ['archived'] } }
+      },
+    },
+    session: {
+      async list() {
+        return { items: [{ sessionId: 'archived', updatedAt: 1_800_000_000_000, title: '远端归档标题' }] }
+      },
+    },
+  })
+
+  assert.equal(result.get('workspace-a')?.[0]?.title, '远端归档标题')
+})
+
+test('归档摘要从远端 session/projections 补齐缺失的标题', async () => {
+  const result = await loadWorkspaceArchivedSessions({
+    workspace: {
+      async *follow() {
+        yield { type: 'baseline', value: { items: [{ workspaceId: 'workspace-a', path: '/work/a', sessionIds: ['archived'] }], archivedSessionIds: ['archived'] } }
+      },
+    },
+    session: {
+      async list() {
+        return { items: [{ sessionId: 'archived', updatedAt: 1_800_000_000_000 }] }
+      },
+      async projections() {
+        return { ok: true, value: { asOfSeq: 8, values: { title: '投影中的远端标题' } } }
+      },
+    },
+  })
+
+  assert.equal(result.get('workspace-a')?.[0]?.title, '投影中的远端标题')
+})
+
+test('归档摘要从远端 session/follow 快照补齐缺失的标题', async () => {
+  const result = await loadWorkspaceArchivedSessions({
+    workspace: {
+      async *follow() {
+        yield { type: 'baseline', value: { items: [{ workspaceId: 'workspace-a', path: '/work/a', sessionIds: ['archived'] }], archivedSessionIds: ['archived'] } }
+      },
+    },
+    session: {
+      async list() {
+        return { items: [{ sessionId: 'archived', updatedAt: 1_800_000_000_000 }] }
+      },
+      async projections() {
+        return { ok: true, value: null }
+      },
+      async *follow() {
+        yield { type: 'snapshot', projections: { asOfSeq: 9, values: { title: '快照中的远端标题' } }, records: [] }
+      },
+    },
+  })
+
+  assert.equal(result.get('workspace-a')?.[0]?.title, '快照中的远端标题')
+})
+
 test('没有归档会话时不渲染归档入口', async () => {
   const header = new FakeArchiveElement('div')
   header.setAttribute('role', 'treeitem')
@@ -527,6 +587,9 @@ test('归档入口在重复扫描时原地复用节点且忽略对话流无关 D
   conversation.setAttribute('data-conversation-session', 'session-live')
   const streamChunk = new FakeArchiveElement('p')
   conversation.appendChild(streamChunk)
+  const chatButton = new FakeArchiveElement('button')
+  Object.defineProperty(chatButton, 'textContent', { get() { assert.fail('归档扫描读取了对话按钮') } })
+  conversation.appendChild(chatButton)
 
   const root = new FakeArchiveElement('div')
   root.append(group, conversation)
@@ -540,9 +603,12 @@ test('归档入口在重复扫描时原地复用节点且忽略对话流无关 D
   }
 
   let queryButtonsCalls = 0
+  let headerScans = 0
   const originalQueryAll = document.querySelectorAll.bind(document)
   document.querySelectorAll = (selector) => {
     if (selector === 'button') queryButtonsCalls += 1
+    if (selector === '[role="tree"]') return [group]
+    if (selector === '[role="treeitem"][aria-expanded]') headerScans++
     return originalQueryAll(selector)
   }
 
@@ -569,6 +635,24 @@ test('归档入口在重复扫描时原地复用节点且忽略对话流无关 D
   assert.ok(initialEntry)
   const baselineQueryCalls = queryButtonsCalls
   const baselineDisconnects = disconnectCount
+  assert.equal(queryButtonsCalls, 0)
+  const initialScans = headerScans
+  for (const name of ['data-codingns-session-logo', 'data-codingns-peer-host-tag', 'data-codingns-cross-host-agent-tag', 'data-codingns-peer-host-dismiss']) {
+    const badge = new FakeArchiveElement('span')
+    badge.setAttribute(name, '')
+    observerCallback([{ type: 'childList', target: group, addedNodes: [badge], removedNodes: [] }])
+  }
+  for (const role of ['tooltip', 'status']) {
+    const tip = new FakeArchiveElement('span')
+    tip.setAttribute('role', role)
+    observerCallback([{ type: 'childList', target: group, addedNodes: [], removedNodes: [tip] }])
+  }
+  observerCallback([{ type: 'childList', target: header, addedNodes: [new FakeArchiveElement('span')], removedNodes: [] }])
+  await nextArchiveTurn()
+  assert.equal(headerScans, initialScans)
+  observerCallback([{ type: 'childList', target: header, addedNodes: [more], removedNodes: [] }])
+  await nextArchiveTurn()
+  assert.equal(headerScans, initialScans + 1)
 
   // 模拟任务流式输出期间对话区高频追加节点：必须被完全忽略。
   const addedTextContainer = new FakeArchiveElement('span')
@@ -609,6 +693,65 @@ test('归档入口在重复扫描时原地复用节点且忽略对话流无关 D
   assert.equal(initialEntry.hidden, true)
   assert.equal(initialEntry.style.display, 'none')
   controller.dispose()
+})
+
+test('loadWorkspaceArchivedSessions 优先使用 Host 记录的真实归档时间，而非回退到等于创建时间的 updatedAt', async () => {
+  const createdAt = Date.UTC(2026, 11, 19, 10, 0)
+  const recordedArchivedAt = Date.UTC(2026, 11, 20, 2, 30)
+  const remoteArchivedAt = Date.UTC(2026, 11, 20, 1, 15)
+  const remote = {
+    workspace: {
+      async *follow() {
+        yield {
+          type: 'baseline',
+          value: {
+            items: [{ workspaceId: 'ws-1', path: '/work', sessionIds: ['s-local', 's-remote', 's-legacy'] }],
+            archivedSessionIds: ['s-local', 's-remote', 's-legacy'],
+          },
+        }
+      },
+    },
+    session: {
+      async list() {
+        return {
+          items: [
+            // DSH 原生 session/list 不返回 archivedAt，且无 user prompt 时 updatedAt === createdAt
+            { sessionId: 's-local', createdAt, updatedAt: createdAt, cwd: '/work', projections: { values: { title: '本机归档会话' } } },
+            // 远端 PeerHost 投影直接携带远端 archivedAt，优先级高于本机表
+            { sessionId: 's-remote', createdAt, updatedAt: createdAt, archivedAt: remoteArchivedAt, cwd: '/work', projections: { values: { title: '远端归档会话' } } },
+            // 历史归档会话没有本地记录时回退到 updatedAt
+            { sessionId: 's-legacy', createdAt, updatedAt: createdAt + 60_000, cwd: '/work', projections: { values: { title: '历史归档会话' } } },
+          ],
+        }
+      },
+    },
+  }
+
+  const map = await loadWorkspaceArchivedSessions(remote, () => Date.UTC(2026, 11, 20, 8, 0), async () => ({
+    's-local': recordedArchivedAt,
+  }))
+  const items = map.get('ws-1') ?? []
+  assert.deepEqual(
+    items.map((item) => ({ id: item.sessionId, archivedAt: item.archivedAt })),
+    [
+      { id: 's-local', archivedAt: recordedArchivedAt },
+      { id: 's-remote', archivedAt: remoteArchivedAt },
+      { id: 's-legacy', archivedAt: createdAt + 60_000 },
+    ],
+  )
+
+  // 最新实时拉取到的记录优先级高于旧快照中的 session.archivedAt
+  const fresher = await loadWorkspaceArchivedSessions(remote, () => Date.UTC(2026, 11, 20, 8, 0), async () => ({
+    's-local': recordedArchivedAt,
+    's-remote': recordedArchivedAt + 120_000,
+  }))
+  assert.equal(fresher.get('ws-1')?.find((item) => item.sessionId === 's-remote')?.archivedAt, recordedArchivedAt + 120_000)
+
+  // readArchiveTimestamps 抛错时不影响归档列表加载，平滑回退到 updatedAt
+  const fallback = await loadWorkspaceArchivedSessions(remote, () => Date.UTC(2026, 11, 20, 8, 0), async () => {
+    throw new Error('RPC unavailable')
+  })
+  assert.equal(fallback.get('ws-1')?.find((item) => item.sessionId === 's-local')?.archivedAt, createdAt)
 })
 
 function workspaceHeader(workspaceId) {

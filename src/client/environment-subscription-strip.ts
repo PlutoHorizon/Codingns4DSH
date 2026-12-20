@@ -18,7 +18,9 @@ import {
   type Sub2ApiUsage,
 } from '../shared/contracts/subscription.js'
 import { callCliRpc } from './cli-catalog.js'
-import { detectActiveDshSessionId, findEnvironmentCardAnchor } from './cloud-computer-session-preview.js'
+import {
+  affectsEnvironment, detectActiveDshSessionId, environmentAttributes, findEnvironmentCardAnchor, mutationElement, workspaceTree,
+} from './cloud-computer-session-preview.js'
 import { subscribeAdapterCatalogChanged } from './adapter-catalog-watch.js'
 import type { CodingNsRpcClient } from './features/types.js'
 import { uiFontSize } from './font-scale.js'
@@ -47,6 +49,24 @@ const FALLBACK_LOCALE = {
   subscribe: () => () => undefined,
   register: () => () => undefined,
 } as unknown as CodingNsLocale
+
+/** Separates persisted usage snapshots by active session so Host data cannot bleed across views. */
+export function environmentSubscriptionCacheKey(sessionId?: string): string {
+  const normalized = sessionId?.trim() ?? ''
+  return normalized !== ''
+    ? `${ENVIRONMENT_SUBSCRIPTION_CACHE_KEY}:${encodeURIComponent(normalized)}`
+    : ENVIRONMENT_SUBSCRIPTION_CACHE_KEY
+}
+
+function subscriptionOverviewPayload(dom: Document, payload: Readonly<Record<string, unknown>> = {}): Record<string, unknown> {
+  const sessionId = detectActiveDshSessionId(dom)?.trim()
+  // Keep the active session marker on both native and projected sessions. The
+  // PeerHost router uses virtual IDs directly and falls back to the foreground
+  // navigation Host for ordinary IDs rendered by the active SessionPanel.
+  return sessionId !== undefined && sessionId !== ''
+    ? { ...payload, sessionId }
+    : { ...payload }
+}
 
 export type QuotaSeverity = 'healthy' | 'warning' | 'critical'
 
@@ -999,10 +1019,13 @@ function resolveBrowserStorage(dom?: Document): OverviewStorageLike | null {
 }
 
 /** Reads the last persisted multi-adapter overview snapshot from localStorage. */
-export function readCachedOverviewSnapshot(storage: OverviewStorageLike | null): CliSubscriptionOverviewSnapshot | null {
+export function readCachedOverviewSnapshot(
+  storage: OverviewStorageLike | null,
+  cacheKey: string = ENVIRONMENT_SUBSCRIPTION_CACHE_KEY,
+): CliSubscriptionOverviewSnapshot | null {
   if (storage === null) return null
   try {
-    const raw = storage.getItem(ENVIRONMENT_SUBSCRIPTION_CACHE_KEY)
+    const raw = storage.getItem(cacheKey)
     if (raw === null || raw.trim() === '') return null
     const parsed = JSON.parse(raw) as unknown
     if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null
@@ -1034,14 +1057,15 @@ export function readCachedOverviewSnapshot(storage: OverviewStorageLike | null):
 export function writeCachedOverviewSnapshot(
   snapshot: CliSubscriptionOverviewSnapshot | null,
   storage: OverviewStorageLike | null,
+  cacheKey: string = ENVIRONMENT_SUBSCRIPTION_CACHE_KEY,
 ): void {
   if (storage === null) return
   try {
     if (snapshot === null || snapshot.entries.length === 0) {
-      storage.removeItem?.(ENVIRONMENT_SUBSCRIPTION_CACHE_KEY)
+      storage.removeItem?.(cacheKey)
       return
     }
-    storage.setItem(ENVIRONMENT_SUBSCRIPTION_CACHE_KEY, JSON.stringify(snapshot))
+    storage.setItem(cacheKey, JSON.stringify(snapshot))
   } catch {
     // Ignore storage quota or restricted context failures.
   }
@@ -1181,7 +1205,11 @@ export function EnvironmentSubscriptionOverview({
 }): ReactElement | null {
   const t = useCodingNsTranslator(locale ?? FALLBACK_LOCALE)
   const resolvedStorage = storage === undefined ? resolveBrowserStorage(dom) : storage
-  const [snapshot, setSnapshot] = useState<CliSubscriptionOverviewSnapshot | null>(() => readCachedOverviewSnapshot(resolvedStorage))
+  const initialCacheKey = environmentSubscriptionCacheKey(detectActiveDshSessionId(dom))
+  const cacheKeyRef = useRef(initialCacheKey)
+  // A persisted snapshot may belong to the previous Host when DSH exposes only
+  // a real session ID. Wait for the current Host query before showing quota data.
+  const [snapshot, setSnapshot] = useState<CliSubscriptionOverviewSnapshot | null>(null)
   const [open, setOpen] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
   const [nowMs, setNowMs] = useState(() => Date.now())
@@ -1220,20 +1248,29 @@ export function EnvironmentSubscriptionOverview({
     setSnapshot((prev) => {
       const next = updater(prev)
       if (next === prev) return prev
-      writeCachedOverviewSnapshot(next, resolvedStorage)
+      writeCachedOverviewSnapshot(next, resolvedStorage, cacheKeyRef.current)
       return next
     })
   }, [resolvedStorage])
 
   const loadOverview = useCallback((force: boolean = false): void => {
     const id = ++requestIdRef.current
-    if (force) setRefreshing(true)
+    const sessionId = detectActiveDshSessionId(dom)?.trim()
+    const nextCacheKey = environmentSubscriptionCacheKey(sessionId)
+    if (cacheKeyRef.current !== nextCacheKey) {
+      cacheKeyRef.current = nextCacheKey
+      setSnapshot(null)
+    }
+    if (force) {
+      setSnapshot(null)
+      setRefreshing(true)
+    }
     void (async () => {
       try {
         const discovery = await callCliRpc<CliSubscriptionOverviewCandidatesResult | CliSubscriptionOverviewSnapshot>(
           rpc,
           'subscription/overview',
-          { mode: 'candidates' },
+          subscriptionOverviewPayload(dom, { mode: 'candidates' }),
         )
         if (disposedRef.current || requestIdRef.current !== id) return
 
@@ -1260,11 +1297,11 @@ export function EnvironmentSubscriptionOverview({
               const result = await callCliRpc<CliSubscriptionOverviewAdapterResult>(
                 rpc,
                 'subscription/overview',
-                {
+                subscriptionOverviewPayload(dom, {
                   adapterId: candidate.id,
                   adapterName: candidate.name,
                   ...(force ? { refresh: true } : {}),
-                },
+                }),
               )
               if (disposedRef.current || requestIdRef.current !== id) return
               if (result !== null && typeof result === 'object' && typeof result.status === 'string') {
@@ -1283,7 +1320,7 @@ export function EnvironmentSubscriptionOverview({
         }
       }
     })()
-  }, [commitSnapshotUpdate, rpc])
+  }, [commitSnapshotUpdate, dom, resolvedStorage, rpc])
 
   useEffect(() => {
     disposedRef.current = false
@@ -1435,7 +1472,7 @@ function isInsideOverviewPopover(target: Node): boolean {
     ) {
       return true
     }
-    cursor = cursor.parentNode
+    cursor = cursor.parentNode ?? null
   }
   return false
 }
@@ -1458,16 +1495,13 @@ export function startEnvironmentSubscriptionStrip(
   installStripStyles(dom)
 
   const storage = resolveBrowserStorage(dom)
-  const initialCached = readCachedOverviewSnapshot(storage)
-  const hasInitialCached = initialCached !== null && initialCached.entries.length > 0
 
   const hostEl = dom.createElement('div')
   hostEl.setAttribute(ENVIRONMENT_SUBSCRIPTION_STRIP_ATTRIBUTE, 'true')
-  hostEl.hidden = !hasInitialCached
-  hostEl.style.display = hasInitialCached ? '' : 'none'
+  hostEl.hidden = true
+  hostEl.style.display = 'none'
 
   let disposed = false
-  let scheduledSync: number | ReturnType<typeof setTimeout> | null = null
   let externalRefresh: ((force?: boolean) => void) | null = null
   let root: Root | null = createRoot(hostEl)
 
@@ -1485,10 +1519,46 @@ export function startEnvironmentSubscriptionStrip(
     }),
   )
 
+  const mount = observeEnvironmentMount(dom, hostEl, {
+    onSessionChange: () => externalRefresh?.(true),
+  })
+  return {
+    refresh(force = false) {
+      if (disposed) return
+      mount.refresh()
+      externalRefresh?.(force)
+    },
+    dispose() {
+      if (disposed) return
+      disposed = true
+      mount.dispose()
+      root?.unmount()
+      root = null
+      hostEl.remove()
+    },
+  }
+}
+
+export function observeEnvironmentMount(
+  dom: Document,
+  hostEl: HTMLElement,
+  options: { readonly onSessionChange?: () => void } = {},
+): EnvironmentSubscriptionStripController {
+  let disposed = false
+  let scheduledSync: number | ReturnType<typeof setTimeout> | null = null
+  let mountedAnchor: HTMLElement | null = null
+  let mountedSessionId: string | undefined
+  let hasSyncedSession = false
+
   const syncMount = (): void => {
     if (disposed) return
-    const activeSessionId = detectActiveDshSessionId(dom)
-    const anchor = findEnvironmentCardAnchor(dom, activeSessionId)
+    const nextSessionId = detectActiveDshSessionId(dom)
+    const previousSessionId = mountedSessionId
+    mountedSessionId = nextSessionId
+    if (hasSyncedSession && previousSessionId !== nextSessionId) options.onSessionChange?.()
+    hasSyncedSession = true
+    const anchor = findEnvironmentCardAnchor(dom, mountedSessionId)
+    mountedAnchor = anchor
     if (anchor === null) {
       if (hostEl.parentElement !== null) hostEl.remove()
       return
@@ -1514,20 +1584,20 @@ export function startEnvironmentSubscriptionStrip(
     }
   }
 
-  const observer = typeof MutationObserver === 'undefined'
-    ? undefined
-    : new MutationObserver((records) => {
-        if (disposed) return
-        // Ignore mutations inside our own mounted strip or portal popover to avoid re-sync churn.
-        const relevant = records.some((record) => {
-          const target = record.target as Node | null
-          if (target === null) return true
-          if (hostEl.contains(target)) return false
-          if (isInsideOverviewPopover(target)) return false
-          return true
-        })
-        if (relevant) scheduleSync()
-      })
+  const relevant = (record: MutationRecord): boolean => {
+    const target = mutationElement(record.target)
+    if (!target || hostEl.contains(target) || target.closest?.(workspaceTree) || isInsideOverviewPopover(target)) return false
+    if (record.attributeName === 'data-conversation-session' && target.contains?.(mountedAnchor)) {
+      return target.getAttribute('data-conversation-session') !== mountedSessionId
+    }
+    return affectsEnvironment(record, target, dom, mountedAnchor, true)
+  }
+  const observer = typeof MutationObserver === 'undefined' ? undefined : new MutationObserver((records = []) => {
+    if (disposed || scheduledSync !== null) return
+    const detached = mountedAnchor !== null && (mountedAnchor.isConnected === false
+      || hostEl.parentElement !== mountedAnchor || mountedAnchor.lastElementChild !== hostEl)
+    if (records.length === 0 || detached || records.some(relevant)) scheduleSync()
+  })
 
   const observeTarget = dom.body ?? dom.documentElement
   if (observer !== undefined && observeTarget !== null) {
@@ -1535,18 +1605,14 @@ export function startEnvironmentSubscriptionStrip(
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ['data-conversation-session', 'data-session-panel', 'hidden'],
+      attributeFilter: environmentAttributes,
     })
   }
 
   syncMount()
 
   return {
-    refresh(force = false) {
-      if (disposed) return
-      syncMount()
-      externalRefresh?.(force)
-    },
+    refresh: syncMount,
     dispose() {
       if (disposed) return
       disposed = true
@@ -1560,9 +1626,6 @@ export function startEnvironmentSubscriptionStrip(
         scheduledSync = null
       }
       observer?.disconnect()
-      root?.unmount()
-      root = null
-      hostEl.remove()
     },
   }
 }

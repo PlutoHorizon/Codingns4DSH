@@ -16,6 +16,7 @@ export interface DshCapabilityMatrixRoute {
 /** 能力版本矩阵是运行时路由和版本检查的共同事实源。 */
 export const DSH_CAPABILITY_MATRIX: readonly DshCapabilityMatrixRoute[] = [
   route('session.external-connectors', 'session-external-connectors-030', 'host', '>=0.3.0-rc.1', 'supported', ['dsh-capabilities/host/connector-adapter.ts', 'host/cli-adapters/feature.ts', 'host/cli-bridge/connector-dispatch.ts']),
+  route('session.external-computer-use', 'session-external-computer-use-030', 'host', '>=0.3.0-rc.3', 'supported', ['dsh-capabilities/host/computer-use-adapter.ts', 'host/cli-adapters/feature.ts', 'host/cli-bridge/cua-dispatch.ts']),
   route('plugin.update.inspect', 'plugin-manager-inspect-021', 'host', '>=0.2.1-rc.2', 'supported', ['dsh-capabilities/host/plugin-update-adapter.ts', 'host/features/plugin-update.ts']),
   route('plugin.update.apply', 'plugin-manager-install-021', 'host', '>=0.2.1-rc.2', 'supported', ['dsh-capabilities/host/plugin-update-adapter.ts', 'host/update/service.ts']),
   route('plugin.host.activation-status', 'plugin-host-version-020', 'host', DSH_COMPATIBILITY, 'supported', ['host/update/service.ts']),
@@ -25,7 +26,7 @@ export const DSH_CAPABILITY_MATRIX: readonly DshCapabilityMatrixRoute[] = [
   route('session.prompt-assembly', 'session-prompt-assembly-021', 'host', '>=0.2.1-alpha.3', 'supported', ['dsh-capabilities/host/session-prompt-adapter.ts', 'host/features/session-prompt-translation.ts', 'host/cli-adapters/feature.ts']),
   route('session.external-model-selection', 'session-external-model-selection-021', 'host', '>=0.2.1-alpha.3', 'supported', ['dsh-capabilities/host/session-model-selection-adapter.ts', 'host/cli-adapters/feature.ts']),
   route('session.external-compaction', 'session-external-compaction-021', 'host', '>=0.2.1-rc.5', 'supported', ['dsh-capabilities/host/session-compaction-adapter.ts', 'host/cli-adapters/feature.ts']),
-  route('session.external-compaction-pressure', 'session-external-compaction-pressure-basic', 'host', '>=0.2.2-alpha.2 <=0.3.0-rc.3', 'supported', ['dsh-capabilities/host/external-compaction-pressure-adapter.ts', 'host/cli-adapters/feature.ts']),
+  route('session.external-compaction-pressure', 'session-external-compaction-pressure-basic', 'host', '>=0.2.2-alpha.2 <=0.3.0-rc.4', 'supported', ['dsh-capabilities/host/external-compaction-pressure-adapter.ts', 'host/cli-adapters/feature.ts']),
   route('session.activation', 'session-activation-021', 'host', '>=0.2.1-alpha.3', 'supported', ['dsh-capabilities/host/session-activation-adapter.ts', 'host/native-session-bridge.ts']),
   route('workspace.session-control', 'workspace-session-control-020', 'host', DSH_COMPATIBILITY, 'supported', ['dsh-capabilities/host/workspace-session-control-adapter.ts', 'host/workspace-mcp/tools.ts']),
   route('workspace.pending-questions', 'workspace-pending-questions-020', 'host', DSH_COMPATIBILITY, 'supported', ['dsh-capabilities/host/workspace-pending-questions-adapter.ts', 'host/workspace-mcp/tools.ts']),
@@ -103,6 +104,7 @@ export const DSH_CAPABILITY_MATRIX: readonly DshCapabilityMatrixRoute[] = [
   route('session.deletion.spill-cleanup', 'session-deletion-spill-cleanup-022', 'host', DSH_COMPATIBILITY, 'supported', ['dsh-capabilities/host/session-deletion-adapter.ts', 'host/session-deletion/cleanup.ts']),
   route('session.deletion.search-reconcile', 'session-deletion-search-reconcile-022', 'host', DSH_COMPATIBILITY, 'supported', ['dsh-capabilities/host/session-deletion-adapter.ts', 'host/session-deletion/cleanup.ts']),
   route('session.deletion.ui-refresh', 'session-deletion-ui-refresh-022', 'client', '>=0.2.2-alpha.3', 'supported', ['dsh-capabilities/client/session-deletion-adapter.ts', 'client/session-deletion.ts']),
+  route('session.cleanup.attachments', 'session-cleanup-attachments-022', 'host', DSH_COMPATIBILITY, 'supported', ['dsh-capabilities/host/attachment-cleanup-adapter.ts', 'host/session-cleanup/attachments.ts']),
 ]
 
 function route(

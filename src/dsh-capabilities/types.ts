@@ -9,6 +9,7 @@ export type DshCapabilityId =
   | 'session.title'
   | 'session.external-performance'
   | 'session.external-connectors'
+  | 'session.external-computer-use'
   | 'session.activation'
   | 'workspace.session-control'
   | 'workspace.pending-questions'
@@ -70,6 +71,7 @@ export type DshCapabilityId =
   | 'session.deletion.spill-cleanup'
   | 'session.deletion.search-reconcile'
   | 'session.deletion.ui-refresh'
+  | 'session.cleanup.attachments'
 
 export type DshCapabilityRuntime = 'host' | 'client'
 export type DshCapabilityRouteStatus = 'supported' | 'deprecated'

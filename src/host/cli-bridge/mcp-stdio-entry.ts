@@ -7,6 +7,7 @@
 
 import { teamToolSchema, teamGuidance } from '../../shared/contracts/agent-team.js'
 import { CONNECTOR_TOOLS, requestConnector } from './connector-tools.js'
+import { CUA_TOOLS, requestCua } from './cua-tools.js'
 import {
   CLOUD_COMPUTER_TOOL_NAMES,
   COMPUTER_BROWSER_ACTIONS,
@@ -18,6 +19,10 @@ import {
   AGENT_ROLE_TOOL_SCHEMAS,
   isAgentRoleToolName,
 } from '../../shared/contracts/agent-role.js'
+import {
+  TERMINAL_BRIDGE_TOOL_SCHEMAS,
+  isTerminalBridgeToolName,
+} from '../../shared/contracts/terminal-bridge.js'
 import {
   PEER_WORKSPACE_TOOL_SCHEMAS,
   isPeerWorkspaceToolName,
@@ -36,8 +41,10 @@ const SUBAGENT_MODE = process.env.CODINGNS_SUBAGENT_MODE
 const CLOUD_COMPUTER_ENABLED = process.env.CODINGNS_CLOUD_COMPUTER_ENABLED === '1'
 const PEER_WORKSPACE_ENABLED = process.env.CODINGNS_PEER_WORKSPACE_ENABLED === '1'
 const AGENT_ROLES_ENABLED = process.env.CODINGNS_AGENT_ROLES_ENABLED === '1'
+const TERMINAL_ENABLED = process.env.CODINGNS_TERMINAL_ENABLED === '1'
 const CONNECTOR_TOKEN = process.env.CODINGNS_CONNECTOR_TOKEN
-const SUBAGENT_BRIDGE_ENABLED = process.env.CODINGNS_SUBAGENT_BRIDGE === '1' || (!CLOUD_COMPUTER_ENABLED && !PEER_WORKSPACE_ENABLED && !AGENT_ROLES_ENABLED && !CONNECTOR_TOKEN)
+const CUA_TOKEN = process.env.CODINGNS_CUA_TOKEN
+const SUBAGENT_BRIDGE_ENABLED = process.env.CODINGNS_SUBAGENT_BRIDGE === '1' || (!CLOUD_COMPUTER_ENABLED && !PEER_WORKSPACE_ENABLED && !AGENT_ROLES_ENABLED && !TERMINAL_ENABLED && !CONNECTOR_TOKEN && !CUA_TOKEN)
 const HAS_COORDINATION_TOOL = SUBAGENT_BRIDGE_ENABLED && (!IS_ANTIGRAVITY || TEAM_TOKEN !== '' || IS_SUBAGENT_CHILD || SUBAGENT_MODE === 'delegate' || (TEAM_TOKEN === '' && !IS_SUBAGENT_CHILD && SUBAGENT_MODE === 'follow-up'))
 const FOLLOW_UP_ONLY = IS_ANTIGRAVITY && TEAM_TOKEN === '' && !IS_SUBAGENT_CHILD && SUBAGENT_MODE === 'follow-up'
 /** 子会话的协调工具只保留回传入口，避免在多个历史 codingns_* 桥接间猜路由。 */
@@ -117,7 +124,7 @@ const FETCH_TOOL_DEFINITION = {
 const CLOUD_COMPUTER_TOOLS = [
   {
     name: CLOUD_COMPUTER_TOOL_NAMES.MANAGE,
-    description: 'Manage Cloud Computers, desktop sessions, exclusive session locks, and /workspace files.',
+    description: 'Manage Cloud Computers, desktop sessions, exclusive session locks, and /workspace files (including upload_file/download_file for transferring local files, binaries, or entire directories directly without Base64).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -128,8 +135,11 @@ const CLOUD_COMPUTER_TOOLS = [
         width: { type: 'number' },
         height: { type: 'number' },
         cwd: { type: 'string' },
-        path: { type: 'string' },
-        content: { type: 'string' },
+        path: { type: 'string', description: 'Cloud Computer /workspace-relative path (optional for upload_file; defaults to basename of localPath).' },
+        localPath: { type: 'string', description: 'Host local file or directory path for upload_file/download_file (absolute, ~/..., or workspace-relative).' },
+        content: { type: 'string', description: 'UTF-8 text content for write_file.' },
+        exclude: { type: 'array', items: { type: 'string' }, description: 'Optional patterns to skip when transferring a directory (e.g. [".git", "node_modules"]).' },
+        overwrite: { type: 'boolean', description: 'Whether download_file may overwrite an existing local file (default true).' },
         expectedRevision: { type: 'number' },
       },
       required: ['action'],
@@ -246,6 +256,12 @@ const AGENT_ROLE_TOOLS = AGENT_ROLE_TOOL_SCHEMAS.map((schema) => ({
   inputSchema: schema.parameters,
 }))
 
+const TERMINAL_TOOLS = TERMINAL_BRIDGE_TOOL_SCHEMAS.map((schema) => ({
+  name: schema.name,
+  description: schema.description,
+  inputSchema: schema.parameters,
+}))
+
 const AVAILABLE_TOOLS = [
   ...(HAS_COORDINATION_TOOL ? [TOOL_DEFINITION] : []),
   ...(SUBAGENT_BRIDGE_ENABLED && !IS_ANTIGRAVITY ? [SEARCH_TOOL_DEFINITION] : []),
@@ -253,7 +269,9 @@ const AVAILABLE_TOOLS = [
   ...(CLOUD_COMPUTER_ENABLED ? CLOUD_COMPUTER_TOOLS : []),
   ...(PEER_WORKSPACE_ENABLED ? PEER_WORKSPACE_TOOLS : []),
   ...(AGENT_ROLES_ENABLED ? AGENT_ROLE_TOOLS : []),
+  ...(TERMINAL_ENABLED ? TERMINAL_TOOLS : []),
   ...(CONNECTOR_TOKEN ? CONNECTOR_TOOLS : []),
+  ...(CUA_TOKEN ? CUA_TOOLS : []),
 ]
 
 let buffer = ''
@@ -318,7 +336,9 @@ async function callTool(params: unknown): Promise<Record<string, unknown>> {
   if (CLOUD_COMPUTER_TOOL_SET.has(name)) return callCloudComputer(name, args)
   if (isPeerWorkspaceToolName(name)) return callPeerWorkspace(name, args)
   if (isAgentRoleToolName(name)) return callAgentRoles(name, args)
+  if (TERMINAL_ENABLED && isTerminalBridgeToolName(name)) return callTerminal(name, args)
   if (CONNECTOR_TOKEN && CONNECTOR_TOOLS.some(tool => tool.name === name)) return requestConnector(fetch, BRIDGE_URL, CONNECTOR_TOKEN, name, args)
+  if (CUA_TOKEN && CUA_TOOLS.some(tool => tool.name === name)) return requestCua(fetch, BRIDGE_URL, CUA_TOKEN, name, args)
   if (name === SEARCH_TOOL_DEFINITION.name) return callSearch(args)
   if (name === FETCH_TOOL_DEFINITION.name) return callFetch(args)
   if (TEAM_TOKEN !== '') {
@@ -436,6 +456,7 @@ async function callCloudComputer(toolName: string, args: Record<string, unknown>
         adapterId: ADAPTER_ID,
         toolName,
         args,
+        localCwd: process.cwd(),
         includeBase64: true,
       }),
       signal: AbortSignal.timeout(DISPATCH_TIMEOUT_MS),
@@ -517,6 +538,28 @@ async function callAgentRoles(toolName: string, args: Record<string, unknown>): 
     return textResult(JSON.stringify(payload), false)
   } catch (error) {
     return textResult(`The agent role bridge is unreachable: ${error instanceof Error ? error.message : String(error)}`, true)
+  }
+}
+
+async function callTerminal(toolName: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const token = TEAM_TOKEN || BRIDGE_TOKEN
+  if (BRIDGE_URL === '' || token === '' || SESSION_ID === '') {
+    return textResult('The CodingNS4DSH terminal bridge is not configured.', true)
+  }
+  try {
+    const response = await fetch(`${BRIDGE_URL}/v1/terminal`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId: SESSION_ID, adapterId: ADAPTER_ID, toolName, args }),
+      signal: AbortSignal.timeout(DISPATCH_TIMEOUT_MS),
+    })
+    const payload = await readJsonRecord(response)
+    if (!response.ok || payload?.ok !== true) {
+      return textResult(JSON.stringify(payload ?? { ok: false, error: `HTTP ${String(response.status)}` }), true)
+    }
+    return textResult(JSON.stringify(payload), false)
+  } catch (error) {
+    return textResult(`The terminal bridge is unreachable: ${error instanceof Error ? error.message : String(error)}`, true)
   }
 }
 

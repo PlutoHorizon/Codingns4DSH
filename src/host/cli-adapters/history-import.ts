@@ -458,6 +458,14 @@ export class HistoryImportService {
     return {adapterId:source.agent,providerSessionId:source.providerSessionId,rawStoreRef:source.file}
   }
   private readonly preparing = new Set<string>()
+  // Share the same full-prefix and stable snapshot check at both admission points.
+  // Always recheck under the lease: another client may append after preflight.
+  private async matchesCursor(saved: Saved, source: Transcript, view: HistorySnapshot, signal: AbortSignal) {
+    return saved.complete === 1 && saved.dirty === 0 && saved.prefixLength === saved.offset
+      && view.identity === saved.identity && view.size === saved.offset
+      && await this.reader.prefix(view, saved.offset, signal) === saved.prefix
+      && (await this.reader.snapshot(source)).stamp === view.stamp
+  }
   async preparePrompt(target: string) {
     if (this.saving.has(target)) await this.saving.get(target)
     if (this.disposed || this.liveTargets.has(target) || (!this.db && !existsSync(join(this.root,'index.sqlite')))) return
@@ -490,10 +498,7 @@ export class HistoryImportService {
       const current = this.saved(saved.key)
       const after = JSON.parse(current.source) as Transcript
       const view = await this.reader.snapshot(after)
-      if (current.target !== target || current.dirty || !current.complete || view.identity !== current.identity
-        || view.size !== current.offset || current.prefixLength !== current.offset
-        || await this.reader.prefix(view, current.offset, signal) !== current.prefix
-        || (await this.reader.snapshot(after)).stamp !== view.stamp) throw new Error('原生历史有变化')
+      if (current.target !== target || !await this.matchesCursor(current, after, view, signal)) throw new Error('原生历史有变化')
       await checkWriter(after)
       signal.throwIfAborted()
     } finally { this.preparing.delete(target) }
@@ -518,9 +523,7 @@ export class HistoryImportService {
       await checkWriter(expected)
       const source = await this.reader.resolve(expected)
       const snapshot = await this.reader.snapshot(source)
-      if (!sameHistoryLayout(expected, source) || snapshot.size !== saved.offset || snapshot.identity !== saved.identity
-        || await this.reader.prefix(snapshot, saved.prefixLength) !== saved.prefix
-        || (await this.reader.snapshot(source)).stamp !== snapshot.stamp) throw new Error('原生历史有变化，请先手动同步，再发送消息')
+      if (!sameHistoryLayout(expected, source) || !await this.matchesCursor(saved, source, snapshot, this.lifetime.signal)) throw new Error('原生历史有变化，请先手动同步，再发送消息')
       await checkWriter(source)
       const claimed = this.database().prepare('UPDATE sources SET dirty=1 WHERE key=? AND target=? AND complete=1 AND dirty=0 AND offset=? AND prefix=? AND identity=?').run(saved.key,target,saved.offset,saved.prefix,saved.identity)
       if (claimed.changes !== 1) throw new Error('原生会话已被其他进程修改，请重新同步')
@@ -580,8 +583,9 @@ export class HistoryImportService {
         }
         const hash = await this.reader.prefix(snapshot, offset)
         if ((await this.reader.snapshot(source)).stamp !== snapshot.stamp) throw new Error('续聊期间日志仍在写入')
-        this.database().prepare('UPDATE sources SET source=?,offset=?,identity=?,prefix=?,prefixLength=?,complete=1,dirty=0 WHERE key=?')
-          .run(JSON.stringify(source), offset, snapshot.identity, hash, offset, saved.key)
+        const updated = this.database().prepare('UPDATE sources SET source=?,offset=?,identity=?,prefix=?,prefixLength=?,complete=1,dirty=0 WHERE key=? AND target=? AND dirty=1 AND offset=? AND identity=? AND prefix=?')
+          .run(JSON.stringify(source), offset, snapshot.identity, hash, offset, saved.key, target, saved.offset, saved.identity, saved.prefix)
+        if (updated.changes !== 1) throw new Error('保存期间历史绑定或进度已改变')
         return true
       }, true)
       if (!stopped) { await persist(); return }

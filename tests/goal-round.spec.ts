@@ -27,12 +27,18 @@ test('goal round guard matches the bound native thread, revision and objective; 
   goal.updatedAt=5;goal.revision=3;assert.equal(check(),false)
   goal.revision=2;assert.equal(check(),true);assert.equal(goal.phase,'complete')
   assert.equal(check(),false)
+  // A long completed round must reconcile before the next dispatch.
+  goal.phase='active'
+  events.push({type:'turn/end',time:90000,data:{reason:{kind:'completed'}}})
+  assert.equal(check(),true)
+  assert.equal(goal.phase,'complete')
+  events.pop()
   db.exec("update thread_goals set status='active'")
   goal.phase='active'
   for(let n=1;n<=3;n++){
     assert.equal(check(),false)
     events.push({type:'assistant/message',data:{content:'complete'}},{type:'turn/end',time:30,data:{reason:{kind:'completed'}}})
-    add(++goal.roundsStarted)
+    if (n<3) add(++goal.roundsStarted)
   }
   assert.equal(check(),true);assert.equal(goal.phase,'paused')
   goal.phase='active';events.push({type:'user/message',data:{source:{kind:'user'}}})

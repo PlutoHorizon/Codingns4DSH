@@ -2,7 +2,7 @@
 
 # CodingNS for DeepSeek Harness
 
-**Custom branch history.16** · [Merge notes and build instructions (Chinese)](docs/history-16.md) · Build from source. The npm badge links to upstream.
+**Custom branch history.24** · [Merge notes and build instructions (Chinese)](docs/history-24.md) · Build from source. The npm badge links to upstream.
 
 **Use 17 coding Agents, manage projects and multiple Hosts, and access your DSH workbench remotely.**
 
@@ -13,9 +13,9 @@
 
 [简体中文](README.md) · **English**
 
-**Prerelease `@jingyi0605/codingns4dsh@0.3.0-rc.2-history.23`** · DSH minimum **`0.2.2-alpha.2`** (temporary Stage0 tested on `0.2.2-rc.5` and `0.3.0-rc.3`; newer versions only warn) · Node **`>= 24.9`** · macOS / Linux / Windows
+**Prerelease `@jingyi0605/codingns4dsh@0.3.0-rc.5-history.24`** · DSH minimum **`0.2.2-alpha.2`** (temporary Stage0 tested on `0.2.2-rc.5` and `0.3.0-rc.4`; newer versions only warn) · Node **`>= 24.9`** · macOS / Linux / Windows
 
-Verification ran in two isolated Stage0 profiles on macOS. The `0.3.0-rc.3` npm CLI needed Cordis components built from the matching upstream tag. The existing Stage0 was not switched. See the [Stage0 verification notes](docs/开发记录/20261122-DSH-0.2.3临时Stage0验收.md) for scope and limitations.
+Verification ran in two isolated Stage0 profiles on macOS. The `0.3.0-rc.4` npm CLI needed Cordis components built from the matching upstream tag. The existing Stage0 was not switched. See the [Stage0 verification notes](docs/开发记录/20261122-DSH-0.2.3临时Stage0验收.md) for scope and limitations.
 
 **[GitHub](https://github.com/jingyi0605/Codingns4DSH)** · **[npm](https://www.npmjs.com/package/@jingyi0605/codingns4dsh)** · **QQ group 1092985965** · **[WeChat / QQ QR codes](#community)**
 
@@ -105,7 +105,7 @@ The table highlights selected capabilities; availability depends on the Agent an
 | **Kiro CLI** | Approvals, questions, thinking controls | CodexHost contributor: [gy212](https://github.com/gy212)<br>Initial integration: [79675cd](https://github.com/BytePioneer-AI/codex-host/commit/79675cdbfdc042eb37a849c3eb1539e9efc40a0d) |
 | **Qoder** | Approvals, questions, thinking controls | CodexHost contributors: [gy212](https://github.com/gy212), [BytePioneer-AI (ChongWen)](https://github.com/BytePioneer-AI)<br>PR #289 merge: [8926130](https://github.com/BytePioneer-AI/codex-host/commit/8926130af1426a467747b66d8d2dbf68f7764a7b) |
 | **Qoder CN** | Approvals, questions, thinking controls | CodexHost contributors: [gy212](https://github.com/gy212), [BytePioneer-AI (ChongWen)](https://github.com/BytePioneer-AI)<br>PR #289 merge: [8926130](https://github.com/BytePioneer-AI/codex-host/commit/8926130af1426a467747b66d8d2dbf68f7764a7b) |
-| **Antigravity** | Session resume, tool calls, thinking controls, native tool approvals | Select Default, Accept edits, Auto review, Plan or Full access. New agy conversations reuse the last selected mode. Full access runs commands and file operations without prompting.<br>CodexHost contributor: [gy212](https://github.com/gy212)<br>Initial integration: [ed4e785](https://github.com/BytePioneer-AI/codex-host/commit/ed4e785116642eafc08e4186e92e83f3816c7765) |
+| **Antigravity** | Session resume, tool calls, thinking controls, native tool approvals | Select Default, Accept edits, Plan or Full access. New agy conversations reuse the last selected mode. Full access runs commands and file operations without prompting.<br>CodexHost contributor: [gy212](https://github.com/gy212)<br>Initial integration: [ed4e785](https://github.com/BytePioneer-AI/codex-host/commit/ed4e785116642eafc08e4186e92e83f3816c7765) |
 
 There is also the **Doubao app** (experimental): it connects directly to the installed, signed-in Doubao desktop app and supports quick chat, expert thinking, cloud work tasks and resuming conversations. It has only been tested on macOS so far; Windows is pending acceptance, and attachment upload and usage queries are not supported.
 
@@ -131,8 +131,6 @@ Choose an Agent and model to start coding. Replies, tool calls, approvals and qu
 - **Session forking**: Pi, Codex, Claude Code and Command Code can fork a new session from an earlier turn.
 
 On DSH `>=0.2.1-rc.5`, run `/compact` without arguments while a Codex or Claude Code session is idle to compact its existing native Agent conversation. Codex waits for its native completion notification. Claude Code resumes the original conversation, runs its native command, and distinguishes actual compaction from outcomes such as insufficient messages. The command does not create a conversation, submit a regular summarization prompt, or replace the history displayed by DSH. The built-in DSH Agent retains DSH's own compaction; other external Agents do not yet have native compaction through this entry point.
-
-In the history settings, open the imported sessions list and choose **Compact into new session** for an idle, bound Codex main thread. Confirmation runs native compaction using model quota. Only the new encrypted block transfers to the new session in the same directory. The original history remains available. Check any separately retained instructions before continuing. This requires the experimental Codex `thread/inject_items` method and a provider that returns encrypted compaction blocks.
 
 <div align="center">
   <table>
@@ -300,12 +298,12 @@ The account menu shows login status, access method, connection latency and Host 
 
 ## Installation
 
-**Requirements**: DSH `>=0.2.2-alpha.2` (tested with `0.3.0-rc.3`; newer versions show an unverified-compatibility warning but do not block installation or operation), Node.js `>=24.9`, and pnpm. Persistent terminals on macOS/Linux also require tmux.
+**Requirements**: DSH `>=0.2.2-alpha.2` (tested with `0.3.0-rc.4`; newer versions show an unverified-compatibility warning but do not block installation or operation), Node.js `>=24.9`, and pnpm. Persistent terminals on macOS/Linux also require tmux.
 
 ### Use the Built-in Web Profile
 
 ```bash
-dsh plugin --profile web add @jingyi0605/codingns4dsh@0.3.0-rc.2-history.23
+dsh plugin --profile web add @jingyi0605/codingns4dsh@0.3.0-rc.5-history.24
 dsh web
 ```
 
@@ -315,7 +313,7 @@ Create a separate environment from the built-in Web profile:
 
 ```bash
 dsh codingns --from-default-profile web --dump-config
-dsh plugin --profile codingns add @jingyi0605/codingns4dsh@0.3.0-rc.2-history.23
+dsh plugin --profile codingns add @jingyi0605/codingns4dsh@0.3.0-rc.5-history.24
 dsh codingns
 ```
 

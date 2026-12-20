@@ -19,6 +19,7 @@ import * as magpieDictionary from './locales/magpie.js'
 import * as pluginUpdateDictionary from './locales/pluginUpdate.js'
 import * as credentialsDictionary from './locales/credentials.js'
 import * as sessionDeletionDictionary from './locales/sessionDeletion.js'
+import * as sessionCleanupDictionary from './locales/sessionCleanup.js'
 import * as cloudComputerDictionary from './locales/cloudComputer.js'
 import * as agentRolesDictionary from './locales/agentRoles.js'
 import * as desktopRefreshDictionary from './locales/desktopRefresh.js'
@@ -315,6 +316,11 @@ const CORE_EN: Record<string, string> = {
   'terminal.cursorBlink': 'Cursor blink',
   'terminal.scrollback': 'Scrollback lines',
   'terminal.inherit': 'Inherit',
+  'terminal.agentAccess': 'Agent access to terminals',
+  'terminal.agentAccessNone': 'No access',
+  'terminal.agentAccessRead': 'Read only (recommended)',
+  'terminal.agentAccessWrite': 'Read and write',
+  'terminal.agentAccessHelp': 'Controls what AI agents can do with the terminals you open in the side panel. Read only lets an agent see terminal output; read and write also lets it type into the terminal, so commands run with your permissions. Changes apply to the next agent request.',
   'terminal.workspaceBinding': 'Bind by workspace (recommended)',
   'terminal.sessionBinding': 'Bind by DSH session',
   'terminal.workspaceBindingHelp': 'Workspace mode shares a terminal between DSH sessions in the same workspace; session mode gives each session its own terminal. Changing the scope requires a restart.',
@@ -546,6 +552,7 @@ const CORE_EN: Record<string, string> = {
   'skills.draftUnsupported': 'This DSH version cannot write a Skill mention. Please upgrade DSH.',
   'cli.loadingModel': 'Loading models…',
   'cli.refreshModels': 'Refresh models',
+  'cli.modelsUnavailable': 'Could not load Antigravity models',
   'cli.zcodeModelsUnavailable': 'Could not load ZCode models',
   'cli.zcodePartialModels': 'Some ZCode models could not be loaded',
   'cli.previousModels': 'Refresh failed. Showing previous models.',
@@ -609,7 +616,7 @@ const CORE_EN: Record<string, string> = {
   'workspace.workspaceHidingDescription': 'Add a Hide workspace action to each workspace menu and show hidden workspaces through the workspace filter.',
   'workspace.showSubscriptionUsage': 'Show subscription and usage',
   'workspace.subscriptionUsageDescription': 'Detect and display provider subscription balances and upstream usage in the conversation footer.',
-  'workspace.subscriptionUsageSettings': 'Settings',
+  'workspace.subscriptionUsageSettings': 'Usage query settings',
   'subscriptionUsage.dialogTitle': 'Usage query settings',
   'subscriptionUsage.dialogHint': 'AGY and Codex use a minimum timeout of 25 seconds. The refresh interval drives the footer usage query; 0 disables automatic refresh, and a result is reused while it is still fresh.',
   'subscriptionUsage.timeoutSecs': 'Query timeout (seconds)',
@@ -935,6 +942,11 @@ const CORE_ZH: Record<string, string> = {
   'terminal.cursorBlink': '光标闪烁',
   'terminal.scrollback': '回滚行数',
   'terminal.inherit': '继承',
+  'terminal.agentAccess': 'Agent 对终端的权限',
+  'terminal.agentAccessNone': '禁止访问',
+  'terminal.agentAccessRead': '只读（推荐）',
+  'terminal.agentAccessWrite': '可读可写',
+  'terminal.agentAccessHelp': '决定 AI Agent 能对你在侧栏打开的终端做什么。只读：Agent 能看到终端输出；可读可写：Agent 还能往终端里输入命令，命令会以你的权限运行。修改后，Agent 下一次请求就会生效。',
   'terminal.workspaceBinding': '按工作区绑定（推荐）',
   'terminal.sessionBinding': '按 DSH 会话绑定',
   'terminal.workspaceBindingHelp': '工作区模式下，同一工作区的不同 DSH 会话共享终端；会话模式下，每个会话拥有独立终端。切换范围需要重启 DSH。',
@@ -1166,6 +1178,7 @@ const CORE_ZH: Record<string, string> = {
   'skills.draftUnsupported': '当前 DSH 不支持写入技能引用，请先升级 DSH。',
   'cli.loadingModel': '加载模型…',
   'cli.refreshModels': '刷新模型列表',
+  'cli.modelsUnavailable': '暂时无法加载 Antigravity 模型',
   'cli.zcodeModelsUnavailable': '暂时无法加载 ZCode 模型',
   'cli.zcodePartialModels': '部分 ZCode 模型未能加载',
   'cli.previousModels': '刷新失败，仍显示上次的模型列表',
@@ -1229,7 +1242,7 @@ const CORE_ZH: Record<string, string> = {
   'workspace.workspaceHidingDescription': '在工作区菜单中加入“隐藏工作区”，通过工作区筛选菜单显示隐藏的工作区并支持恢复。',
   'workspace.showSubscriptionUsage': '显示订阅/用量检测',
   'workspace.subscriptionUsageDescription': '在对话底部检测并显示 Agent 订阅余额和上游用量。',
-  'workspace.subscriptionUsageSettings': '设置',
+  'workspace.subscriptionUsageSettings': '用量查询设置',
   'subscriptionUsage.dialogTitle': '用量查询设置',
   'subscriptionUsage.dialogHint': 'AGY 和 Codex 的查询超时最低为 25 秒。自动查询间隔作用于对话底部的用量查询，0 表示不自动查询，间隔内的查询结果会直接复用。',
   'subscriptionUsage.timeoutSecs': '超时时间（秒）',
@@ -1302,6 +1315,7 @@ const en: Record<string, string> = {
   ...pluginUpdateDictionary.en,
   ...credentialsDictionary.en,
   ...sessionDeletionDictionary.en,
+  ...sessionCleanupDictionary.en,
   ...cloudComputerDictionary.en,
   ...agentRolesDictionary.en,
   ...desktopRefreshDictionary.en,
@@ -1327,6 +1341,7 @@ const zh: Record<string, string> = {
   ...pluginUpdateDictionary.zh,
   ...credentialsDictionary.zh,
   ...sessionDeletionDictionary.zh,
+  ...sessionCleanupDictionary.zh,
   ...cloudComputerDictionary.zh,
   ...agentRolesDictionary.zh,
   ...desktopRefreshDictionary.zh,

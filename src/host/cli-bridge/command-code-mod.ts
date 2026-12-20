@@ -32,7 +32,10 @@ interface ToolModuleLike {
   }
   readonly run: (context: { readonly input: unknown }) => Promise<{
     readonly ok: boolean
-    readonly content?: readonly { readonly type: 'text'; readonly text: string }[]
+    readonly content?: readonly (
+      | { readonly type: 'text'; readonly text: string }
+      | { readonly type: 'image'; readonly data: string; readonly mimeType: string }
+    )[]
     readonly error?: string
   }>
 }
@@ -58,8 +61,10 @@ export default function codingNsSubagentMod(cmd: ModApiLike): void {
   const cloudComputerEnabled = process.env.CODINGNS_CLOUD_COMPUTER_ENABLED === '1'
   const peerWorkspaceEnabled = process.env.CODINGNS_PEER_WORKSPACE_ENABLED === '1'
   const agentRolesEnabled = process.env.CODINGNS_AGENT_ROLES_ENABLED === '1'
+  const terminalEnabled = process.env.CODINGNS_TERMINAL_ENABLED === '1'
   const connector = process.env.CODINGNS_CONNECTOR_TOKEN
-  const subagentBridgeEnabled = process.env.CODINGNS_SUBAGENT_BRIDGE === '1' || (!cloudComputerEnabled && !peerWorkspaceEnabled && !agentRolesEnabled && !connector)
+  const cua = process.env.CODINGNS_CUA_TOKEN
+  const subagentBridgeEnabled = process.env.CODINGNS_SUBAGENT_BRIDGE === '1' || (!cloudComputerEnabled && !peerWorkspaceEnabled && !agentRolesEnabled && !terminalEnabled && !connector && !cua)
   const bridgeConfigured = baseUrl !== '' && token !== '' && sessionId !== ''
   // 未注入屏蔽标记且没有桥接配置时才是独立运行的 Command Code；DSH 启动的
   // 会话始终带标记，不能因为桥接暂时不可用而回退到原生 agent。
@@ -74,6 +79,9 @@ export default function codingNsSubagentMod(cmd: ModApiLike): void {
   }
   if (agentRolesEnabled && bridgeConfigured) {
     addAgentRoleTools(cmd, baseUrl, teamToken || token, sessionId, process.env.CODINGNS_ADAPTER_ID ?? 'command-code')
+  }
+  if (terminalEnabled && bridgeConfigured) {
+    addTerminalTools(cmd, baseUrl, teamToken || token, sessionId, process.env.CODINGNS_ADAPTER_ID ?? 'command-code')
   }
   if (connector && bridgeConfigured) {
     // This standalone mod receives the same schemas as the stdio entry.
@@ -99,7 +107,41 @@ export default function codingNsSubagentMod(cmd: ModApiLike): void {
       })
     }
   }
-  if (connector && !subagentBridgeEnabled && nativeAgentDisabled) {
+  if (cua && bridgeConfigured) {
+    const schemas = JSON.parse(process.env.CODINGNS_CUA_SCHEMAS ?? '[]') as {
+      name: string; description: string; inputSchema: Record<string, unknown>
+    }[]
+    for (const { name, description, inputSchema } of schemas) {
+      cmd.addTool?.({
+        schema: { name, description, input_schema: inputSchema },
+        run: async ({ input }) => {
+          try {
+            const response = await fetch(baseUrl + '/v1/cua', {
+              method: 'POST', headers: { authorization: 'Bearer ' + cua, 'content-type': 'application/json' },
+              body: JSON.stringify({ toolName: name, args: input ?? {} }), signal: AbortSignal.timeout(600_000),
+            })
+            const result = await response.json() as { ok?: boolean; content?: { type: string; text?: string; data?: string; mimeType?: string }[] }
+            const blocks = Array.isArray(result.content) ? result.content : []
+            if (!response.ok || !result.ok) {
+              const message = blocks.filter(b => b.type === 'text' && typeof b.text === 'string').map(b => b.text).join('\n')
+              return { ok: false, error: message || 'DSH Computer Use unavailable.' }
+            }
+            const content: ({ readonly type: 'text'; readonly text: string } | { readonly type: 'image'; readonly data: string; readonly mimeType: string })[] = []
+            for (const b of blocks) {
+              if (b.type === 'text' && typeof b.text === 'string') content.push({ type: 'text', text: b.text })
+              else if (b.type === 'image' && typeof b.data === 'string' && typeof b.mimeType === 'string') {
+                content.push({ type: 'image', data: b.data, mimeType: b.mimeType })
+              }
+            }
+            return { ok: true, content: content.length > 0 ? content : [{ type: 'text', text: 'Completed without output.' }] }
+          } catch {
+            return { ok: false, error: 'DSH Computer Use result unavailable. Verify the desktop state before retrying.' }
+          }
+        },
+      })
+    }
+  }
+  if ((connector || cua) && !subagentBridgeEnabled && nativeAgentDisabled) {
     cmd.hooks({
       onSessionStart: () => {
         if (cmd.getActiveTools && cmd.setActiveTools) cmd.setActiveTools(cmd.getActiveTools().filter(name => !['agent', 'agent_output'].includes(name)))
@@ -453,9 +495,9 @@ async function dispatchRequest(baseUrl: string, token: string, request: BridgeRe
 const CLOUD_COMPUTER_TOOL_SPECS = [
   {
     name: 'computer_manage',
-    description: 'Manage Cloud Computers, desktop sessions, exclusive session locks, and /workspace files.',
+    description: 'Manage Cloud Computers, desktop sessions, exclusive session locks, and /workspace files (use upload_file/download_file to transfer local files, binaries, or directories directly without Base64).',
     properties: {
-      action: { type: 'string', enum: ['list_computers', 'list_sessions', 'create_session', 'lock_status', 'acquire_lock', 'release_lock', 'list_files', 'read_file', 'write_file'] },
+      action: { type: 'string', enum: ['list_computers', 'list_sessions', 'create_session', 'lock_status', 'acquire_lock', 'release_lock', 'list_files', 'read_file', 'write_file', 'upload_file', 'download_file'] },
       computerId: { type: 'string' },
       desktopSessionId: { type: 'string' },
       name: { type: 'string' },
@@ -463,7 +505,10 @@ const CLOUD_COMPUTER_TOOL_SPECS = [
       height: { type: 'number' },
       cwd: { type: 'string' },
       path: { type: 'string' },
+      localPath: { type: 'string' },
       content: { type: 'string' },
+      exclude: { type: 'array', items: { type: 'string' } },
+      overwrite: { type: 'boolean' },
       expectedRevision: { type: 'number' },
     },
   },
@@ -590,7 +635,7 @@ async function runCloudComputerTool(
     const response = await fetch(`${baseUrl}/v1/cloud-computer`, {
       method: 'POST',
       headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ sessionId, adapterId, toolName, args, includeBase64: false }),
+      body: JSON.stringify({ sessionId, adapterId, toolName, args, localCwd: process.cwd(), includeBase64: false }),
       signal: AbortSignal.timeout(DISPATCH_TIMEOUT_MS),
     })
     const result = await response.json() as { readonly ok?: unknown; readonly message?: unknown; readonly error?: unknown }
@@ -863,6 +908,93 @@ async function runAgentRoleTool(
     return { ok: true, content: [{ type: 'text', text: JSON.stringify(result) }] }
   } catch (error) {
     return { ok: false, error: `Unable to connect to the DSH agent role bridge: ${error instanceof Error ? error.message : String(error)}` }
+  }
+}
+
+const TERMINAL_TOOL_SPECS = [
+  {
+    name: 'terminal_list',
+    description: 'List the terminals open in the side panel of the current DSH workspace: the interactive terminals the user opened themselves (origin=manual) and processes started from debug launch profiles (origin=launch). Use this, not desktop or Computer Use tools, whenever the user asks you to look at, check or continue "the terminal". Read-only.',
+    parameters: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'terminal_read',
+    description: 'Read the recent output of one DSH side-panel terminal returned by terminal_list. Read-only; does not change the terminal.',
+    parameters: {
+      type: 'object',
+      properties: {
+        terminalId: { type: 'string' },
+        limitBytes: { type: 'integer', minimum: 1, maximum: 65536 },
+      },
+      required: ['terminalId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'terminal_write',
+    description: 'Type input into one DSH side-panel terminal returned by terminal_list. Refused unless the user set terminal agent access to "read and write" in Terminal settings. The text runs in the user\'s visible terminal with the user\'s permissions; end a command with "\\r" to press Enter. Never type passwords.',
+    parameters: {
+      type: 'object',
+      properties: {
+        terminalId: { type: 'string' },
+        data: { type: 'string' },
+      },
+      required: ['terminalId', 'data'],
+      additionalProperties: false,
+    },
+  },
+] as const
+
+function addTerminalTools(
+  cmd: ModApiLike,
+  baseUrl: string,
+  token: string,
+  sessionId: string,
+  adapterId: string,
+): void {
+  for (const schema of TERMINAL_TOOL_SPECS) {
+    cmd.addTool?.({
+      schema: {
+        name: schema.name,
+        description: schema.description,
+        input_schema: schema.parameters,
+      },
+      run: async ({ input }) => runTerminalTool(baseUrl, token, sessionId, adapterId, schema.name, input),
+    })
+  }
+}
+
+async function runTerminalTool(
+  baseUrl: string,
+  token: string,
+  sessionId: string,
+  adapterId: string,
+  toolName: string,
+  rawInput: unknown,
+): Promise<{ readonly ok: boolean; readonly content?: readonly { readonly type: 'text'; readonly text: string }[]; readonly error?: string }> {
+  const args = asRecord(rawInput) ?? {}
+  if (baseUrl === '' || token === '' || sessionId === '') {
+    return { ok: false, error: 'The DSH terminal bridge is unavailable.' }
+  }
+  try {
+    const response = await fetch(`${baseUrl}/v1/terminal`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId, adapterId, toolName, args }),
+      signal: AbortSignal.timeout(DISPATCH_TIMEOUT_MS),
+    })
+    const result = await response.json() as { readonly ok?: unknown; readonly message?: unknown; readonly error?: unknown }
+    if (!response.ok || result.ok !== true) {
+      const detail = typeof result.message === 'string' && result.message.trim() !== ''
+        ? result.message.trim()
+        : typeof result.error === 'string' && result.error.trim() !== ''
+          ? result.error.trim()
+          : `HTTP ${String(response.status)}`
+      return { ok: false, error: detail }
+    }
+    return { ok: true, content: [{ type: 'text', text: JSON.stringify(result) }] }
+  } catch (error) {
+    return { ok: false, error: `Unable to connect to the DSH terminal bridge: ${error instanceof Error ? error.message : String(error)}` }
   }
 }
 

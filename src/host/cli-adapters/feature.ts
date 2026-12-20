@@ -98,6 +98,7 @@ import { isSessionTranslationInputEnabled } from '../features/session-translatio
 import { translationFailure } from '../features/session-translation-runtime.js'
 import { createDshCapabilityRegistry } from '../../dsh-capabilities/routes.js'
 import type { ConnectorAdapter } from '../../dsh-capabilities/host/connector-adapter.js'
+import type { ExternalComputerUseAdapter } from '../../dsh-capabilities/host/computer-use-adapter.js'
 import type { SessionModelSelectionAdapter } from '../../dsh-capabilities/host/session-model-selection-adapter.js'
 import type { SessionCompactionAdapter } from '../../dsh-capabilities/host/session-compaction-adapter.js'
 import type { ExternalCompactionPressureAdapter } from '../../dsh-capabilities/host/external-compaction-pressure-adapter.js'
@@ -107,6 +108,7 @@ import { attachmentFileNotice } from '../../shared/attachment-prompts.js'
 import { getPeerWorkspaceBridge, subscribePeerWorkspaceBridge } from '../cli-bridge/peer-workspace-bridge-holder.js'
 import { externalPeerWorkspacePromptReminder } from '../cli-bridge/injections.js'
 import { getAgentRoleBridge, subscribeAgentRoleBridge } from '../cli-bridge/agent-role-bridge-holder.js'
+import { getTerminalBridge, subscribeTerminalBridge } from '../cli-bridge/terminal-bridge-holder.js'
 import { CROSS_HOST_ERROR_CODES, supportsCrossHostAdapter } from '../../shared/contracts/cross-host-agent.js'
 import { sessionPromptScope, type SessionPromptAdapter } from '../../dsh-capabilities/host/session-prompt-adapter.js'
 import { createSessionPromptTranslation } from '../features/session-prompt-translation.js'
@@ -159,6 +161,7 @@ export function createCliAdaptersFeature(options: {
         { capability: 'session.external-compaction-pressure', required: false, fallback: 'degrade' },
         { capability: 'session.external-performance', required: false, fallback: 'degrade' },
         { capability: 'session.external-connectors', required: false, fallback: 'degrade' },
+        { capability: 'session.external-computer-use', required: false, fallback: 'degrade' },
       ],
     },
     async start(context) {
@@ -182,7 +185,18 @@ export function createCliAdaptersFeature(options: {
       }
       let subscriptions: Pick<ProviderSubscriptionService, 'read' | 'reset'> = options.subscriptions ?? buildSubscriptions(context.services.settings?.get())
       const subscriptionOverview = new SubscriptionOverviewService({
-        readCatalog: () => registry.catalog(),
+        // The overview is often the first catalog consumer on a fresh Stage0
+        // process. `registry.catalog()` intentionally reports adapters as
+        // pending until their one-time detection finishes, which would make
+        // the overview keep only its synthetic DSH candidate and never retry.
+        // Resolve that startup state before filtering to installed adapters.
+        readCatalog: async () => {
+          const catalog = await registry.catalog()
+          const pending = catalog
+            .filter(adapter => adapter.enabled && (adapter.detectionState === 'pending' || adapter.detectionState === 'running'))
+            .map(adapter => adapter.id)
+          return pending.length === 0 ? catalog : registry.catalogForUse(pending)
+        },
         readSubscription: (adapterId, readOptions) => subscriptions.read(adapterId, undefined, undefined, readOptions),
       })
       const magpieCommandStore = options.magpieCommandStore ?? new FileMagpieCommandStore()
@@ -1002,6 +1016,7 @@ export function createCliAdaptersFeature(options: {
       // 转投成 DSH 原生可续子会话；关闭或模块停用时收回端口并清空驱动句柄。
       let bridgeServer: SubagentBridgeServer | undefined
       let connectors: ConnectorAdapter | undefined
+      let computerUse: ExternalComputerUseAdapter | undefined
       let bridgeSync: Promise<void> = Promise.resolve()
       let subagentBridgeDesired = false
       const syncBridgeServer = async (): Promise<void> => {
@@ -1010,7 +1025,9 @@ export function createCliAdaptersFeature(options: {
           || getCloudComputerBridge() !== undefined
           || getPeerWorkspaceBridge() !== undefined
           || getAgentRoleBridge() !== undefined
+          || getTerminalBridge() !== undefined
           || connectors !== undefined
+          || computerUse !== undefined
         )
         if (enabled === (bridgeServer !== undefined)) return
         if (!enabled) {
@@ -1067,6 +1084,10 @@ export function createCliAdaptersFeature(options: {
         scheduleBridgeSync()
       })
       context.resources.add(unsubscribeAgentRoleBridge)
+      const unsubscribeTerminalBridge = subscribeTerminalBridge(() => {
+        scheduleBridgeSync()
+      })
+      context.resources.add(unsubscribeTerminalBridge)
       if (dshContext?.inject && context.services.dshVersion) {
         const scope = dshContext.inject(['agents', 'tools', 'mcpManager'], scoped => {
           const capability = createDshCapabilityRegistry(context.services.dshVersion!, 'host', scoped)
@@ -1083,6 +1104,21 @@ export function createCliAdaptersFeature(options: {
           }, 'CodingNS connector bridge')
         })
         context.resources.add(() => scope.dispose())
+        const cuaScope = dshContext.inject(['agents', 'tools', 'systemPrompt', 'attachments'], scoped => {
+          const capability = createDshCapabilityRegistry(context.services.dshVersion!, 'host', scoped)
+            .getProfile(scoped).capabilities.get('session.external-computer-use')
+          if (capability?.status !== 'ready') return
+          const adapter = capability.value as ExternalComputerUseAdapter
+          computerUse = adapter
+          scheduleBridgeSync()
+          scoped.effect(() => () => {
+            if (computerUse !== adapter) return
+            computerUse = undefined
+            bridgeServer?.runtime.cua?.clear()
+            scheduleBridgeSync()
+          }, 'CodingNS computer use bridge')
+        })
+        context.resources.add(() => cuaScope.dispose())
       }
       // 初始值必须在任何派发之前落地：桥接开启后第一批并行调用就会读取上限。
       syncSubagentBridgeSettings(context.services.settings?.get().subagentBridge)
@@ -1462,6 +1498,7 @@ export function createCliAdaptersFeature(options: {
           }
           let releaseDelegation: (() => void) | undefined
           let releaseConnectors: (() => void) | undefined
+          let releaseCua: (() => void) | undefined
           try {
             if (isDelegation) checkDelegation()
             if (hasCarrier) {
@@ -1488,6 +1525,13 @@ export function createCliAdaptersFeature(options: {
                 console.warn('CodingNS connector discovery failed. Continuing without connectors.')
               }
             }
+            if (adapterId !== 'dsh' && computerUse) {
+              try {
+                releaseCua = await bridgeServer?.runtime.cua?.bind(computerUse, sessionId, adapterId, value?.tools, signal)
+              } catch {
+                console.warn('CodingNS Computer Use discovery failed. Continuing without DSH Computer Use.')
+              }
+            }
             yield* stream(value, sessionId, messages, next, { storedConfig, adapterId, dshSelection, liveSelection }, isDelegation ? checkDelegation : undefined)
           } catch (error) {
             if (error === delegationTurnEnded) {
@@ -1499,6 +1543,7 @@ export function createCliAdaptersFeature(options: {
             yield* delegationErrorStream(error.message, error.code)
           } finally {
             watcher?.dispose()
+            releaseCua?.()
             releaseConnectors?.()
             releaseDelegation?.()
           }
@@ -2473,7 +2518,8 @@ function resolveParentAdapter(
   lastUsedProvider?: string,
   preferSelectedExternal = false,
 ): string {
-  if (session.teamId) return session.adapterId
+  // 外部子代理的目标由委派指定，宿主继承的父模型不能覆盖该绑定。
+  if (session.teamId || (session.origin === 'subagent' && session.adapterId !== 'dsh')) return session.adapterId
   const selected = fromCliProviderId(providerId)
   if (providerId !== undefined && selected === undefined) return 'dsh'
   if (preferSelectedExternal && selected !== undefined && registry.isEnabled(selected)) return selected
