@@ -1,3 +1,5 @@
+import { hasNativeStepNoticeInput } from './native-step-input.js'
+import { reconcileGoal } from './goal-round.js'
 import { installHistoryPagination } from './history-pagination.js'
 import { installHistoryPreflight } from './history-preflight.js'
 import { isZcodeReplyLanguage } from '../../shared/contracts/cli-adapter.js'
@@ -1165,6 +1167,11 @@ export function createCliAdaptersFeature(options: {
             yield { type: 'finish', reason: { kind: 'stop' } }
             return
           }
+          if (!externalTurn && config.adapterId === 'codex' && !hasNativeStepNoticeInput(messages)
+            && reconcileGoal(context.services.dshContext, sessionId, config.providerSessionId)) {
+            yield { type: 'finish', reason: { kind: 'stop' } }
+            return
+          }
           const turnInput: ReturnType<typeof extractTurnInput> = externalTurn
             ? { prompt: '', translationPrompt: '', untranslatedPrompt: '', translatePrompt: false, attachments: [], credentialCarriers: [], messages: [], priorMessages: [], stepContinuation: false }
             : extractTurnInput(messages, context.services.dshContext, teamInputs.take(sessionId, messages))
@@ -1384,6 +1391,9 @@ export function createCliAdaptersFeature(options: {
             const originalTask = delegationTaskTitle(extractText(humanMessage?.content), original)
             const sessionTitle = originalTask === undefined ? undefined : parseCredentialCarriers(originalTask).text
             for await (const chunk of registry.execute({ ...input, adapterId: config.adapterId }, sessionTitle, checkDelegation)) {
+              if (chunk.type === 'finish' && chunk.reason === 'stop' && config.adapterId === 'codex') {
+                reconcileGoal(context.services.dshContext, sessionId, config.providerSessionId)
+              }
               if (chunk.type === 'tool-event') externalTerminalJobs.observeToolEvent(sessionId, config.adapterId, chunk)
               if (chunk.type === 'step-boundary') {
                 if (input.signal?.aborted) {

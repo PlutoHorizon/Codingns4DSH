@@ -545,7 +545,13 @@ export class HistoryImportService {
       const saved = this.database().prepare('SELECT * FROM sources WHERE target=? AND dirty=1').get(target) as unknown as Saved | undefined
       if (!saved) return
       const succeeded = this.finishedTargets.delete(target)
-      return await this.exclusive(saved.key, async () => {
+      // DSH can emit turn/end before cancellation releases the driver and
+      // before Codex flushes turn_aborted. Keep only the per-source lease while waiting.
+      const session = this.native?.get(target) as {seq?:number;eventAt?(n:number):any} | undefined
+      const last = session?.eventAt?.((session.seq ?? 0)-1)
+      const stopped = !succeeded && last?.type === 'turn/end' && last.data?.reason?.kind === 'aborted'
+        && last.data.reason.reason?.kind === 'user' && JSON.parse(saved.source).agent === 'codex'
+      const persist = () => this.exclusive(saved.key, async () => {
         await this.native?.flush(target)
         await this.registry.releaseHistorySession(target)
         const previous = JSON.parse(saved.source) as Transcript
@@ -576,7 +582,15 @@ export class HistoryImportService {
         if ((await this.reader.snapshot(source)).stamp !== snapshot.stamp) throw new Error('续聊期间日志仍在写入')
         this.database().prepare('UPDATE sources SET source=?,offset=?,identity=?,prefix=?,prefixLength=?,complete=1,dirty=0 WHERE key=?')
           .run(JSON.stringify(source), offset, snapshot.identity, hash, offset, saved.key)
+        return true
       }, true)
+      if (!stopped) { await persist(); return }
+      for (const delay of [100, 350, 1000]) {
+        await new Promise(resolve => setTimeout(resolve, delay))
+        if (this.disposed) return
+        try { if (await persist()) return }
+        catch (error) { if (delay === 1000) throw error }
+      }
     } finally { this.releaseTurn(target) }
   }
 }

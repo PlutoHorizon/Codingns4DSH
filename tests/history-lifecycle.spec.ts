@@ -291,3 +291,22 @@ test('isolated Codex CLI persists a fresh child and DSH can bind and resume it',
   assert.equal((await a.sync(key,undefined)).imported,1)
   assert.equal((await a.sync(key,undefined)).imported,0)
 })
+
+test('manual goal stop waits for driver release and the matching abort without reimport',async t=>{
+  const {a,key,file,registry,native}=await setup(t)
+  const {sessionId}=await a.sync(key,undefined)
+  await a.beforeTurn(sessionId)
+  const time=Date.now(),timestamp=new Date(time).toISOString()
+  const events=[{type:'turn/start',time,data:{turn:2}},{type:'user/message',data:{source:{kind:'goal'},content:[{type:'text',text:'goal prompt'}]}},{type:'turn/end',time,data:{turn:2,reason:{kind:'aborted',reason:{kind:'user'}}}}]
+  native.get=()=>({seq:events.length,eventAt:(i:number)=>events[i],append(){}} as never)
+  let calls=0
+  registry.releaseHistorySession=async()=>{if(++calls===1)throw Error('driver still exiting')}
+  const row=(type:string,payload:object)=>JSON.stringify({type,payload,timestamp})+'\n'
+  await appendFile(file,row('event_msg',{type:'task_started',turn_id:'x'})+row('response_item',{type:'message',role:'user',content:'goal prompt'}))
+  const done=a.afterTurn(sessionId)
+  await new Promise(resolve=>setTimeout(resolve,150))
+  await appendFile(file,row('event_msg',{type:'turn_aborted',turn_id:'x'}))
+  await done
+  assert.equal(calls,2)
+  assert.equal(a.status(sessionId)?.dirty,0)
+})
