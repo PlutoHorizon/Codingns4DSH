@@ -332,6 +332,15 @@ test('incremental overview merge preserves object identity on no-op, keeps cache
   }, candidateIds)
   assert.equal(afterEmpty, afterUpdate)
 
+  const agy = { ...claudeEntry, adapterId: 'antigravity' }
+  const prior = { ...initial, entries: [agy, grokEntry] }
+  const failed = { adapterId: agy.adapterId, status: 'empty' as const, entry: null, capturedAt: initial.capturedAt }
+  const stale = mergeOverviewAdapterResult(prior, { ...failed, issue: 'timeout' }, [agy.adapterId, 'grok'])
+  assert.equal(stale?.entries[0]?.usage.stale, true)
+  assert.equal(stale?.entries[0]?.usage.capturedAt, agy.usage.capturedAt)
+  const denied = mergeOverviewAdapterResult(stale, { ...failed, issue: 'auth' }, [agy.adapterId, 'grok'])
+  assert.deepEqual(denied?.entries, [grokEntry])
+
   // Prune removes disabled adapters and returns same reference when unchanged.
   assert.equal(pruneOverviewEntries(afterUpdate, candidateIds), afterUpdate)
   const pruned = pruneOverviewEntries(afterUpdate, ['claude-code'])

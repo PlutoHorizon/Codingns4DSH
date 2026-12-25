@@ -117,7 +117,19 @@ export interface CliSubscriptionOverviewCandidatesResult {
 }
 
 /** Result of refreshing one adapter inside the multi-adapter subscription overview. */
+export type QuotaIssue = 'missing' | 'auth' | 'timeout' | 'unavailable'
+
+export function quotaIssueKey(issue: unknown) {
+  switch (issue) {
+    case 'missing': return 'usage.quotaMissing'
+    case 'auth': return 'usage.quotaAuth'
+    case 'timeout': return 'usage.quotaTimeout'
+    default: return 'usage.quotaUnavailable'
+  }
+}
+
 export interface CliSubscriptionOverviewAdapterResult {
+  readonly issue?: QuotaIssue
   readonly adapterId: string
   readonly status: 'ok' | 'empty' | 'error'
   readonly entry: CliSubscriptionOverviewEntry | null
@@ -311,6 +323,7 @@ export interface MagpieUsageSnapshot {
 
 /** 新版 Host 的用量响应；Client 仍兼容旧版直接返回订阅对象的 Host。 */
 export interface CliSubscriptionSnapshot {
+  readonly issue?: QuotaIssue
   readonly providerUsage: CliSubscriptionUsage | null
   readonly magpie: MagpieUsageSnapshot | null
 }

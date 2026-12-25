@@ -100,6 +100,8 @@ export class SubscriptionOverviewService {
       return existing.promise
     }
 
+    // Don't reuse a previous account's positive result after an explicit recheck.
+    if (refresh) this.adapterCache.delete(adapterId)
     const request = this.fetchSingleAdapter(adapterId, options.adapterName, refresh)
     this.adapterInFlight.set(adapterId, { force: refresh, promise: request })
     try {
