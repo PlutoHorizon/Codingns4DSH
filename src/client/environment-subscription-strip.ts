@@ -3,7 +3,7 @@ import type { CSSProperties, ReactElement } from 'react'
 import { createPortal } from 'react-dom'
 import { createRoot, type Root } from 'react-dom/client'
 import {
-  hasDisplayableSubscriptionUsage,
+  hasDisplayableSubscriptionUsage, quotaIssueKey, QUOTA_MAX_AGE_MS, type QuotaIssue,
   type CliSubscriptionGroup,
   type CliSubscriptionGroupWindow,
   type CliSubscriptionOverviewAdapterResult,
@@ -942,7 +942,7 @@ function AdapterOverviewSection({
 }
 
 export function EnvironmentSubscriptionPopover({
-  items,
+  items, notices = [],
   refreshing,
   nowMs,
   t,
@@ -951,6 +951,7 @@ export function EnvironmentSubscriptionPopover({
   onRefresh,
 }: {
   readonly items: readonly PresentedAdapterOverview[]
+  readonly notices?: readonly string[]
   readonly refreshing: boolean
   readonly nowMs: number
   readonly t: CodingNsTranslator
@@ -987,8 +988,9 @@ export function EnvironmentSubscriptionPopover({
       }, createElement(RefreshIcon, undefined)),
     ),
     createElement('div', { style: popoverBodyStyle },
+      ...notices.map((message, index) => createElement('div', { key: index, style: popoverEmptyStyle }, message)),
       items.length === 0
-        ? createElement('div', { style: popoverEmptyStyle }, t('usage.overviewEmpty'))
+        ? notices.length ? null : createElement('div', { style: popoverEmptyStyle }, t('usage.overviewEmpty'))
         : items.map((item, index) => createElement(AdapterOverviewSection, {
             key: item.adapterId,
             item,
@@ -1136,11 +1138,20 @@ export function mergeOverviewAdapterResult(
   result: CliSubscriptionOverviewAdapterResult,
   candidateIds: readonly string[],
 ): CliSubscriptionOverviewSnapshot | null {
-  if (result.status === 'error') return prev
   const prevEntries = prev?.entries ?? []
   const existingIndex = prevEntries.findIndex((item) => item.adapterId === result.adapterId)
 
-  if (result.status === 'empty' || result.entry === null || !hasDisplayableSubscriptionUsage(result.entry.usage)) {
+  if (result.issue === 'auth' && existingIndex !== -1) {
+    return { capturedAt: result.capturedAt, entries: prevEntries.filter(entry => entry.adapterId !== result.adapterId) }
+  }
+  if ((result.adapterId === 'codex' || result.adapterId === 'antigravity') && result.status !== 'ok' && existingIndex !== -1) {
+    const previous = prevEntries[existingIndex]!
+    if (previous.usage.stale) return prev
+    const entries = [...prevEntries]
+    entries[existingIndex] = { ...previous, usage: { ...previous.usage, stale: true } }
+    return { entries, capturedAt: result.capturedAt }
+  }
+  if (result.status === 'error' || result.status === 'empty' || result.entry === null || !hasDisplayableSubscriptionUsage(result.entry.usage)) {
     return prev
   }
 
@@ -1212,6 +1223,7 @@ export function EnvironmentSubscriptionOverview({
   const [snapshot, setSnapshot] = useState<CliSubscriptionOverviewSnapshot | null>(null)
   const [open, setOpen] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
+  const [issues, setIssues] = useState<Record<string, QuotaIssue>>({})
   const [nowMs, setNowMs] = useState(() => Date.now())
   const [placement, setPlacement] = useState<OverviewPopoverPlacement>(() => ({
     left: POPOVER_MARGIN,
@@ -1229,11 +1241,19 @@ export function EnvironmentSubscriptionOverview({
   const items: PresentedAdapterOverview[] = []
   if (snapshot !== null) {
     for (const entry of snapshot.entries) {
+      if (entry.usage.stale && Date.now() - Date.parse(entry.usage.capturedAt) >= QUOTA_MAX_AGE_MS) continue
       const presented = presentAdapterOverview(entry, t)
       if (presented !== null) items.push(presented)
     }
   }
-  const hasItems = items.length > 0
+  const notices = Object.entries(issues).map(([id, issue]) => (id === 'codex' ? 'Codex' : 'AGY') + ' · ' + t(quotaIssueKey(issue)))
+  for (const entry of snapshot?.entries ?? []) {
+    if (!entry.usage.stale || (entry.adapterId !== 'codex' && entry.adapterId !== 'antigravity')) continue
+    const at = Date.parse(entry.usage.capturedAt)
+    notices.push(entry.adapterName + ' · ' + (Date.now() - at >= QUOTA_MAX_AGE_MS
+      ? t('usage.quotaUnavailable') : t('usage.cachedQuota', { time: new Date(at).toLocaleTimeString() })))
+  }
+  const hasItems = items.length > 0 || notices.length > 0
 
   useEffect(() => {
     hostEl.hidden = !hasItems
@@ -1260,11 +1280,9 @@ export function EnvironmentSubscriptionOverview({
     if (cacheKeyRef.current !== nextCacheKey) {
       cacheKeyRef.current = nextCacheKey
       setSnapshot(null)
+      setIssues({})
     }
-    if (force) {
-      setSnapshot(null)
-      setRefreshing(true)
-    }
+    if (force) setRefreshing(true)
     void (async () => {
       try {
         const discovery = await callCliRpc<CliSubscriptionOverviewCandidatesResult | CliSubscriptionOverviewSnapshot>(
@@ -1276,6 +1294,7 @@ export function EnvironmentSubscriptionOverview({
 
         // Older Host fallback: returned a full snapshot instead of candidates list.
         if (discovery !== null && typeof discovery === 'object' && 'entries' in discovery && Array.isArray(discovery.entries)) {
+          setIssues({})
           commitSnapshotUpdate((prev) => mergeFullOverviewSnapshot(prev, discovery))
           return
         }
@@ -1284,6 +1303,16 @@ export function EnvironmentSubscriptionOverview({
           ? discovery.candidates
           : []
         const candidateIds = candidates.map((candidate) => candidate.id)
+        const report = (adapter: string, issue?: QuotaIssue) => {
+          if (disposedRef.current || requestIdRef.current !== id || (adapter !== 'codex' && adapter !== 'antigravity')) return
+          setIssues(previous => {
+            const next = { ...previous }
+            if (issue) next[adapter] = issue
+            else delete next[adapter]
+            return next
+          })
+        }
+        setIssues(previous => Object.fromEntries(Object.entries(previous).filter(([key]) => candidateIds.includes(key))))
 
         // Prune adapters that were disabled/uninstalled while keeping all remaining rows intact.
         commitSnapshotUpdate((prev) => pruneOverviewEntries(prev, candidateIds))
@@ -1305,10 +1334,15 @@ export function EnvironmentSubscriptionOverview({
               )
               if (disposedRef.current || requestIdRef.current !== id) return
               if (result !== null && typeof result === 'object' && typeof result.status === 'string') {
+                report(candidate.id, result.status === 'ok' ? undefined : result.issue ?? 'unavailable')
                 commitSnapshotUpdate((prev) => mergeOverviewAdapterResult(prev, result, candidateIds))
               }
             } catch {
-              // Keep cached entry on transient single-adapter RPC failure.
+              if (disposedRef.current || requestIdRef.current !== id) return
+              report(candidate.id, 'unavailable')
+              commitSnapshotUpdate(prev => mergeOverviewAdapterResult(prev, {
+                adapterId: candidate.id, entry: null, status: 'error', capturedAt: new Date().toISOString(),
+              }, candidateIds))
             }
           }),
         )
@@ -1425,7 +1459,7 @@ export function EnvironmentSubscriptionOverview({
     : null
   const popover = open
     ? createElement(EnvironmentSubscriptionPopover, {
-        items,
+        items, notices,
         refreshing,
         nowMs,
         t,
@@ -1448,6 +1482,7 @@ export function EnvironmentSubscriptionOverview({
       },
     },
       createElement('span', { className: 'codingns-env-quota-rings' },
+        items.length === 0 ? t('usage.quotaUnavailable') : null,
         ...items.map((item) => createElement(AdapterRingBadge, {
           key: item.adapterId,
           item,

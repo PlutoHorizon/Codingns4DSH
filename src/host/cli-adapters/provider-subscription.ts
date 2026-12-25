@@ -9,7 +9,8 @@ import { identifyModelProvider, MODEL_PROVIDER_DEFINITIONS, normalizeProviderBas
 import { OfficialProviderSubscriptionService, type OfficialProviderSubscriptionOptions } from './official-provider-subscription.js'
 import { ZcodeSubscriptionService, type ZcodeSubscriptionOptions } from './zcode-subscription.js'
 import { JsonRpcProcess, JsonRpcRequestError } from './json-rpc-process.js'
-import { detectBinary } from './rpc-driver-utils.js'
+import type { QuotaIssue } from '../../shared/contracts/subscription.js'
+import { detectCodexBinary } from './codex-binary.js'
 import { QoderSubscriptionService, type QoderSubscriptionOptions } from './qoder-subscription.js'
 import { NewApiSubscriptionService, type NewApiSubscriptionOptions, isOfficialAgentBaseUrl } from './new-api-subscription.js'
 import { CodeBuddySubscriptionService, type CodeBuddySubscriptionOptions } from './codebuddy-subscription.js'
@@ -467,23 +468,31 @@ export class CodexSubscriptionService implements SubscriptionReader {
     } catch { return 'unavailable' }
   }
 
-  private readonly binaries: readonly string[]
+  private readonly binaries: readonly string[] | undefined
   private readonly runSpawnSync: typeof spawnSync
   private readonly runSpawn: typeof spawn
   private readonly timeoutMs: number
   private readonly homeDirectory: string
+  issue: QuotaIssue | undefined
   private command: string | null = null
 
   constructor(options: CodexSubscriptionOptions = {}) {
-    this.binaries = options.binaries ?? ['codex']
+    this.binaries = options.binaries
     this.runSpawnSync = options.spawnSync ?? spawnSync
     this.runSpawn = options.spawn ?? spawn
     this.timeoutMs = options.timeoutMs ?? 8_000
     this.homeDirectory = options.homeDirectory ?? (process.env.CODEX_HOME ?? join(homedir(), '.codex'))
   }
 
+  private async resolveCommand(): Promise<string | null> {
+    // Use the chat driver's signed desktop fallback only for the default candidate list.
+    const result = await detectCodexBinary(this.binaries, this.runSpawnSync, this.binaries === undefined)
+    return result.command
+  }
+
   async read(modelId?: string): Promise<CliSubscriptionUsage | null> {
     const generation = ++this.generation
+    this.issue = undefined
     if (hasThirdPartyCodexConfig(this.homeDirectory)) {
       this.lastQuota = null
       return null
@@ -491,8 +500,11 @@ export class CodexSubscriptionService implements SubscriptionReader {
     const identity = this.authRevision()
     let timedOut = false
     try {
-      this.command ??= (await detectBinary({ binaries: this.binaries, spawnSync: this.runSpawnSync })).command
-      if (this.command === null) return null
+      this.command ??= await this.resolveCommand()
+      if (this.command === null) {
+        if (generation === this.generation) this.issue = 'missing'
+        return null
+      }
       const rpc = new JsonRpcProcess({ command: this.command, args: ['app-server'], spawn: this.runSpawn })
       const controller = new AbortController()
       const timer = setTimeout(() => { timedOut = true; controller.abort() }, this.timeoutMs)
@@ -523,6 +535,10 @@ export class CodexSubscriptionService implements SubscriptionReader {
       const message = String(error)
       const denied = /\b(?:401|403)\b|unauthori|forbidden|authenticat|sign in|login|logged in|invalid.grant|invalid.token|expired.token|verification required/i.test(message)
       const transient = timedOut || /timeout|timed out|network|fetch failed|econn|eai_again|connection|socket|\b(?:429|5\d\d)\b/i.test(message)
+      if (generation === this.generation) {
+        this.issue = denied ? 'auth' : timedOut || /timeout|timed out/i.test(message) ? 'timeout' : 'unavailable'
+        if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') this.command = null
+      }
       if (denied || !transient || !last || last.identity !== this.authRevision() || Date.now() - last.capturedAt >= QUOTA_MAX_AGE_MS) {
         if (generation === this.generation) this.lastQuota = null
         return null
@@ -537,7 +553,7 @@ export class CodexSubscriptionService implements SubscriptionReader {
     this.generation++
     this.lastQuota = null
     if (hasThirdPartyCodexConfig(this.homeDirectory)) throw new Error('Codex 使用第三方配置，无法重置官方订阅')
-    this.command ??= (await detectBinary({ binaries: this.binaries, spawnSync: this.runSpawnSync })).command
+    this.command ??= await this.resolveCommand()
     if (this.command === null) throw new Error('未找到 Codex CLI，无法重置订阅')
     const rpc = new JsonRpcProcess({ command: this.command, args: ['app-server'], spawn: this.runSpawn })
     const controller = new AbortController()
