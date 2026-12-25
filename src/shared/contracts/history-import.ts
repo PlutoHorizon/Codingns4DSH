@@ -1,5 +1,5 @@
 /** Read-only native transcript import; no executable tool payload crosses this API. */
-export type HistoryAgent = 'claude-code' | 'codex'
+export type HistoryAgent = 'claude-code' | 'codex' | 'antigravity'
 export interface HistoryCandidate {
   key: string
   agent: HistoryAgent

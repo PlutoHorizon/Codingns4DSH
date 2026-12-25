@@ -135,7 +135,7 @@ export class HistoryImportService {
     return { ...page, sessions }
   }
   async discover(agent: HistoryAgent, cursor = 0, signal?: AbortSignal, primary = false) {
-    if (!['claude-code','codex'].includes(agent)) throw new Error('本版仅支持 Claude Code 与 Codex')
+    if (!['claude-code','codex','antigravity'].includes(agent)) throw new Error('不支持该历史来源')
     signal = signal ? AbortSignal.any([signal,this.lifetime.signal]) : this.lifetime.signal
     return this.exclusive('discover', async () => {
       const result = await this.reader.discover(agent, cursor, signal, primary)
@@ -472,7 +472,7 @@ export class HistoryImportService {
     const saved = this.database().prepare('SELECT * FROM sources WHERE target=?').get(target) as unknown as Saved | undefined
     if (!saved) return
     const previous = JSON.parse(saved.source) as Transcript
-    if (previous.agent !== 'codex') return
+    if (previous.agent !== 'codex' && previous.agent !== 'antigravity') return
     if (this.preparing.has(target) || (this.syncJob?.state === 'running' && this.syncJob.key === saved.key)) throw new Error('正在同步历史')
     this.preparing.add(target)
     try {

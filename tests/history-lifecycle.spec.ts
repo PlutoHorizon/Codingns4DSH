@@ -1,3 +1,6 @@
+import { DatabaseSync } from 'node:sqlite'
+import { pathToFileURL } from 'node:url'
+import { agyLog, agyMessage } from '../data/build/dist/host/cli-adapters/history-antigravity.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, rm, writeFile, appendFile } from 'node:fs/promises'
@@ -11,15 +14,27 @@ import { CodingNsCliAdapterRegistry } from '../data/build/dist/host/cli-adapters
 import { HistoryImportService } from '../data/build/dist/host/cli-adapters/history-import.js'
 import { NativeHistoryReader } from '../data/build/dist/host/cli-adapters/native-history-reader.js'
 
-async function setup(t: test.TestContext, agent: 'codex'|'claude-code' = 'codex') {
+async function setup(t: test.TestContext, agent: 'codex'|'claude-code'|'antigravity' = 'codex') {
   const root = await mkdtemp(join(tmpdir(),'history-lifecycle-'))
   const dir = join(root,agent==='codex'?'sessions':'projects')
   await mkdir(dir)
-  const file = join(dir,'session.jsonl')
+  const file = agent==='antigravity'?agyLog(root,agyId):join(dir,'session.jsonl')
   const record = (id: string) => (agent==='codex'
     ? JSON.stringify({type:'session_meta',payload:{id,cwd:root}})+'\n'+JSON.stringify({type:'response_item',payload:{role:'user',type:'message',content:'test'}})
     : JSON.stringify({type:'user',uuid:'u1',sessionId:id,cwd:root,message:{role:'user',content:'test'}}))+'\n'
-  await writeFile(file,record('initial'))
+  if (agent==='antigravity') {
+    await mkdir(join(file,'..'),{recursive:true})
+    await mkdir(join(root,'conversations'))
+    const summary=new DatabaseSync(join(root,'conversation_summaries.db'))
+    summary.exec('CREATE TABLE conversation_summaries(conversation_id,title,workspace_uris,status,not_fully_idle,nesting_depth,parent_conversation_id,step_count,last_modified_time)')
+    summary.prepare("INSERT INTO conversation_summaries VALUES(?,?,?,'CASCADE_RUN_STATUS_IDLE',0,0,'',3,1)").run(agyId,'demo',JSON.stringify([pathToFileURL(root).href]))
+    summary.close()
+    const db=new DatabaseSync(join(root,'conversations',agyId+'.db'))
+    db.exec('CREATE TABLE trajectory_meta(cascade_id)')
+    db.prepare('INSERT INTO trajectory_meta VALUES(?)').run(agyId)
+    db.close()
+    await writeFile(file,agyLine('first')+agyLine('tool','GENERIC')+agyLine('ok','PLANNER_RESPONSE'))
+  } else await writeFile(file,record('initial'))
   const store = new CodingNsCliSessionStore()
   const registry = new CodingNsCliAdapterRegistry([{descriptor:{id:agent,name:agent},async *executeTurn(){assert.fail('no execution')}}] as never,{}, {sessionStore:store})
   const sessions = new Map<string,Session>()
@@ -33,7 +48,7 @@ async function setup(t: test.TestContext, agent: 'codex'|'claude-code' = 'codex'
     historyTargetDeleted:async (id:string)=>!sessions.has(id),
     async flush(){}, async attachHistoryWorkspace(){},
   }
-  const reader = new NativeHistoryReader({codex:root,'claude-code':root})
+  const reader = new NativeHistoryReader({antigravity:root,codex:root,'claude-code':root})
   const make = ()=>new HistoryImportService(native as never,registry,reader,join(root,'state'))
   const a=make(), b=make()
   t.after(async()=>{a.close();b.close();await registry.dispose();await rm(root,{recursive:true,force:true})})
@@ -309,4 +324,41 @@ test('manual goal stop waits for driver release and the matching abort without r
   await done
   assert.equal(calls,2)
   assert.equal(a.status(sessionId)?.dirty,0)
+})
+
+const agyId='12345678-1234-1234-1234-123456789abc'
+function agyLine(text:string,type='USER_INPUT') {
+  return JSON.stringify({step_index:0,type,status:'DONE',source:type==='USER_INPUT'?'USER_EXPLICIT':'MODEL',
+    content:type==='USER_INPUT'?'<USER_REQUEST>'+text+'</USER_REQUEST><ADDITIONAL_METADATA>private':text,
+    thinking:'private',tool_calls:[{name:'never execute'}],created_at:'2026-12-15T03:54:00Z'})+'\n'
+}
+
+test('agy: native binding, repeated step indices, writer lease and append-only sync',async t=>{
+  const {a,b,file,key,registry}=await setup(t,'antigravity')
+  const first=await a.sync(key,undefined)
+  assert.equal(first.imported,2)
+  const target=first.sessionId
+  assert.equal(registry.getSession(target).providerSessionId,agyId)
+  assert.equal(registry.getSession(target).adapterId,'antigravity')
+  await appendFile(file,agyLine('second'))
+  assert.equal((await a.sync(key,target)).imported,1)
+  await a.preparePrompt(target)
+  await a.beforeTurn(target)
+  await assert.rejects(b.sync(key,target))
+  await appendFile(file,agyLine('live'))
+  a.driverFinished(target,true)
+  await a.afterTurn(target)
+  assert.equal(a.status(target)?.dirty,0)
+  assert.equal((await b.sync(key,target)).imported,0)
+  await writeFile(file,agyLine('replaced'))
+  await assert.rejects(a.sync(key,target))
+})
+
+test('agy: only explicit input and visible planner text enter history',()=>{
+  assert.equal(agyMessage(JSON.parse(agyLine('hello')),0)[0]?.text,'hello')
+  assert.equal(agyMessage(JSON.parse(agyLine('ok','PLANNER_RESPONSE')),4)[0]?.text,'ok')
+  for(const type of ['SYSTEM_MESSAGE','GENERIC','CHECKPOINT','ERROR_MESSAGE'])
+    assert.deepEqual(agyMessage(JSON.parse(agyLine('secret',type)),0),[])
+  assert.deepEqual(agyMessage({...JSON.parse(agyLine('ignored')),status:'RUNNING'},1),[])
+  assert.throws(()=>agyLog('/tmp','../escape'))
 })

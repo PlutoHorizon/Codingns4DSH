@@ -1,3 +1,4 @@
+import { pathToFileURL } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
 import { startTestHost } from './history-test-host.mjs'
 import assert from 'node:assert/strict'
@@ -48,6 +49,22 @@ for(const agent of ['claude-code','codex']) {
   expected=messages.size
  }
  fixtures.push({agent,path,id,record,expected,cwd:await realpath(cwd)})
+}
+if (!snapshot) {
+ const id=randomUUID(), home=join(dir,'.gemini','antigravity-cli'), cwd=await realpath(original)
+ const path=join(home,'brain',id,'.system_generated','logs','transcript_full.jsonl')
+ await mkdir(join(path,'..'),{recursive:true});await mkdir(join(home,'conversations'))
+ const summary=new DatabaseSync(join(home,'conversation_summaries.db'))
+ summary.exec('CREATE TABLE conversation_summaries(conversation_id,title,workspace_uris,status,not_fully_idle,nesting_depth,parent_conversation_id,step_count,last_modified_time)')
+ summary.prepare("INSERT INTO conversation_summaries VALUES(?,?,?,'CASCADE_RUN_STATUS_IDLE',0,0,'',2,1)").run(id,'agy',JSON.stringify([pathToFileURL(cwd).href]))
+ summary.close()
+ const db=new DatabaseSync(join(home,'conversations',id+'.db'))
+ db.exec('CREATE TABLE trajectory_meta(cascade_id)')
+ db.prepare('INSERT INTO trajectory_meta VALUES(?)').run(id)
+ db.close()
+ const record=n=>({type:'USER_INPUT',source:'USER_EXPLICIT',content:'<USER_REQUEST>test '+n+'</USER_REQUEST>',status:'DONE',step_index:0,created_at:'2026-12-15T03:54:00Z'})
+ await writeFile(path,JSON.stringify(record(1))+'\n'+JSON.stringify({...record(1),type:'GENERIC',content:'never execute'})+'\n')
+ fixtures.push({agent:'antigravity',path,id,record,expected:1,cwd})
 }
 // The two protocol fixtures permit a real DSH prompt/turn without model traffic.
 if (!snapshot) {
@@ -135,7 +152,7 @@ createInterface({input:process.stdin}).on('line',line=>{
  for(const command of ['claude','codex'])await writeFile(join(bin,command),'#!'+process.execPath+'\n'+fixtureCode,{mode:0o700})
 }
 const log=createWriteStream(join(dir,'host.log'),{mode:0o600})
-const child=fork(resources+'/app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/index.js',[resources+'/app.asar/dsh',profile,resources+'/runtime/primary-runtime',resources+'/runtime/primary-runtime/dependencies/pnpm/bin/pnpm.mjs',resources+'/runtime/bin'],{execPath:join(hostApp,'MacOS/DeepSeek Harness'),execArgv:['--expose-internals'],env:{...process.env,PATH:snapshot?process.env.PATH:join(dir,'bin')+':'+process.env.PATH,CODINGNS_RESUME_FIXTURES:JSON.stringify(Object.fromEntries(fixtures.map(({agent,path,id})=>[agent,{path,id}]))),ELECTRON_RUN_AS_NODE:'1',DSH_HOME:join(dir,'dsh'),CODINGNS4DSH_STATE_DIR:join(dir,'state'),CLAUDE_CONFIG_DIR:join(dir,'claude-code'),CODEX_HOME:join(dir,'codex'),DSH_TELEMETRY_MODE:'DISABLED',DSH_CLIENT_VERSION:hostVersion,DSH_APP_VERSION:hostVersion},stdio:['ignore','pipe','pipe','ipc']})
+const child=fork(resources+'/app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/index.js',[resources+'/app.asar/dsh',profile,resources+'/runtime/primary-runtime',resources+'/runtime/primary-runtime/dependencies/pnpm/bin/pnpm.mjs',resources+'/runtime/bin'],{execPath:join(hostApp,'MacOS/DeepSeek Harness'),execArgv:['--expose-internals'],env:{...process.env,HOME:dir,PATH:snapshot?process.env.PATH:join(dir,'bin')+':'+process.env.PATH,CODINGNS_RESUME_FIXTURES:JSON.stringify(Object.fromEntries(fixtures.map(({agent,path,id})=>[agent,{path,id}]))),ELECTRON_RUN_AS_NODE:'1',DSH_HOME:join(dir,'dsh'),CODINGNS4DSH_STATE_DIR:join(dir,'state'),CLAUDE_CONFIG_DIR:join(dir,'claude-code'),CODEX_HOME:join(dir,'codex'),DSH_TELEMETRY_MODE:'DISABLED',DSH_CLIENT_VERSION:hostVersion,DSH_APP_VERSION:hostVersion},stdio:['ignore','pipe','pipe','ipc']})
 const cookie = startTestHost(child)
   child.stdout.pipe(log);child.stderr.pipe(log)
 const report={hostVersion,version:JSON.parse(await readFile(join(pluginPath,'package.json'))).version,packaged:Boolean(artifact),method:'isolated App-bundled desktop-host API; '+(snapshot?'frozen real transcript copy':'synthetic transcripts and CLI protocol fixtures')+'; no model requests; no user profile writes',results:[]}
@@ -194,7 +211,7 @@ try{
   assert.equal(events.filter(e=>e.type==='model/selection').at(-1)?.data.model,'provider-default')
   assert.equal(events.filter(e=>e.type==='plugin:codingns/history-message').length,f.expected+1);assert.ok(!events.some(e=>e.type==='step/start'||e.type==='tool/call'))
   let nativeResume
-  if (!snapshot) {
+  if (!snapshot && f.agent!=='antigravity') {
    const catalog=await cli('catalog/refresh',{adapterId:f.agent})
    const command=f.agent==='claude-code'?'claude':'codex'
    assert.ok(JSON.stringify(catalog).includes(join(dir,'bin',command)), 'Refusing to send a test prompt to a real CLI')

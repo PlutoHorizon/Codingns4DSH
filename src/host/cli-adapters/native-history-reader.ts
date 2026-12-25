@@ -1,3 +1,4 @@
+import { agyIds, agyLog, agyMessage, agyMetadata } from './history-antigravity.js'
 import { readCodexThread, type ThreadMetadata } from './history-codex-access.js'
 import { LOG_LIMIT, openHistoryFile, stampOf } from './history-files.js'
 import { historyTitle } from '../../shared/contracts/history-display.js'
@@ -102,6 +103,7 @@ export async function readLines(file: string, start: number, budget = HISTORY_PA
 
 /** Only primary transcript events are projected. Tool records become inert explanatory text. */
 export function decodeRecord(agent: HistoryAgent, record: Record<string, any>, byte: number, anonymousId = `byte-${byte}`): HistoryMessage[] {
+  if (agent === 'antigravity') return agyMessage(record,byte).map(m => ({...m,text:bounded(m.text)}))
   if (record.isSidechain === true) return []
   const payload = object(record.payload)
   const message = agent === 'claude-code' ? object(record.message) : payload
@@ -148,6 +150,7 @@ export function historyIssue(error:unknown) {
 export class NativeHistoryReader {
   constructor(readonly homes: Record<HistoryAgent, string> = {
     'claude-code': process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'),
+    antigravity: join(homedir(), '.gemini', 'antigravity-cli'),
     codex: process.env.CODEX_HOME || join(homedir(), '.codex'),
   }, private readonly readThread = readCodexThread) {}
   async *files(directory: string, depth = 0): AsyncGenerator<string> {
@@ -165,6 +168,12 @@ export class NativeHistoryReader {
     const root = await realpath(this.homes[agent]), path = await realpath(file)
     const rel = relative(root, path)
     if (rel.startsWith('..') || isAbsolute(rel)) throw new Error('历史来源超出 Agent 数据目录')
+    if (agent === 'antigravity') {
+      const id = rel.split(/[\\/]/)[1] ?? ''
+      const meta = await agyMetadata(root,id,file)
+      return {agent, root, file, ...meta, providerSessionId:id, title:historyTitle(meta.title) || id,
+        key:digest([agent,root,id].join('\0')), modifiedAt:(await stat(path)).mtimeMs}
+    }
     const page = await readLines(path, 0, HISTORY_PAGE_BYTES)
     let id = '', cwd = '', title = '', preview = '', subagent = false, agentCreated = false
     for (const line of page.lines) {
@@ -203,6 +212,23 @@ export class NativeHistoryReader {
     if (!Number.isSafeInteger(skip) || skip < 0 || skip > 100000) throw new Error('无效发现游标')
     const roots = agent === 'codex' ? ['sessions','archived_sessions'] : ['projects']
     const candidates: Transcript[] = []; const errors: string[] = []
+    if (agent === 'antigravity') {
+      const root = await realpath(this.homes.antigravity)
+      const ids = await agyIds(root,skip,primary)
+      for (const id of ids.slice(0,40)) {
+        signal?.throwIfAborted()
+        try {
+          const row = await this.inspect(agent,agyLog(root,id))
+          if (!row || (primary && row.subagent)) continue
+          const page = await readLines(row.file,0,64*1024,signal)
+          const preview = page.lines.flatMap(line=>agyMessage(line.value,line.start))
+            .filter(m=>m.role==='user').map(m=>m.text.slice(0,300)).join(' … ').slice(0,600)
+          if (!page.lines.length) throw Error('agy 历史日志为空或尚未写入完整消息')
+          candidates.push({...row,preview,title:row.title===id ? historyTitle(preview)||id : row.title})
+        } catch (error) { if (errors.length < 10) errors.push(historyIssue(error)) }
+      }
+      return {candidates,next:ids.length>40 ? skip+40 : null,errors}
+    }
     if (primary && agent === 'codex') {
       const catalog = this.catalog(skip)
       if (catalog) {
@@ -258,9 +284,10 @@ export class NativeHistoryReader {
   /** Find the current Codex head and follow its explicit byte-bounded history references. */
   async resolve(source: Transcript, signal?: AbortSignal, operation: object = {}): Promise<Transcript> {
     if (source.agent !== 'codex') {
+      if (source.agent === 'antigravity' && source.file !== agyLog(source.root,source.providerSessionId)) throw Error('agy 绑定异常')
       const current = await this.inspect(source.agent, source.file)
       if (!current || current.key !== source.key || current.cwd !== source.cwd) {
-        throw new Error('Claude Code 历史会话或工作目录已改变，请刷新后核对')
+        throw new Error('原生历史会话或工作目录已改变，请刷新后核对')
       }
       return source
     }

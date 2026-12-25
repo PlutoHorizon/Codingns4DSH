@@ -707,7 +707,7 @@ export function createCliAdaptersFeature(options: {
           }
           case 'history/discover': {
             const p = asRecord(payload)
-            if (p?.adapterId !== 'claude-code' && p?.adapterId !== 'codex') throw new Error('只支持 Claude Code / Codex')
+            if (p?.adapterId !== 'claude-code' && p?.adapterId !== 'codex' && p?.adapterId !== 'antigravity') throw new Error('只支持 Claude Code / Codex / agy')
             return historyImport.discover(p.adapterId, typeof p.cursor === 'number' ? p.cursor : 0, signal, p.primary === true)
           }
           case 'history/import':

@@ -57,7 +57,7 @@ export function HistoryView({node,t = resolveCodingNsTranslator()}: {node:{data:
         ? h('div',{style:{minWidth:0,overflowWrap:'anywhere'}},h(DshMarkdownText,{text:m.text,labels:markdownLabels,streaming:false,omitHtml:true}))
         : h('div',{style:{whiteSpace:'pre-wrap',overflowWrap:'anywhere',lineHeight:1.6}},m.text)
       return h('article',{key:id,style:{alignSelf:m.role === 'user'?'flex-end':'stretch',maxWidth:m.role === 'user'?'88%':'100%',padding:'10px 14px',borderRadius:12,background:m.role === 'user'?dshThemeColor.inputBackground:undefined}},
-        h('div',{style:{fontSize:12,color:dshThemeColor.labelTertiary,marginBottom:6}},m.role === 'user'?t('historyImport.you'):agent === 'codex'?'Codex':'Claude Code', ' · ', h('time',{dateTime:m.timestamp,title:m.timestamp},historyTime(m.timestamp))),
+        h('div',{style:{fontSize:12,color:dshThemeColor.labelTertiary,marginBottom:6}},m.role === 'user'?t('historyImport.you'):agent === 'codex'?'Codex':agent === 'antigravity'?'Antigravity':'Claude Code', ' · ', h('time',{dateTime:m.timestamp,title:m.timestamp},historyTime(m.timestamp))),
         context ? h('details',undefined,h('summary',undefined,t('historyImport.nativeContext')),body) : body)
     }))
 }
