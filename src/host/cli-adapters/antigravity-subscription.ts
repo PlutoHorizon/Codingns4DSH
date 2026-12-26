@@ -1,4 +1,4 @@
-import { QUOTA_MAX_AGE_MS } from '../../shared/contracts/subscription.js'
+import { QUOTA_MAX_AGE_MS, type QuotaIssue } from '../../shared/contracts/subscription.js'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
@@ -16,8 +16,8 @@ import { resolveAntigravityModelId } from './model-catalog.js'
 
 const USAGE_CACHE_MS = 15 * 60_000
 const EXHAUSTED_USAGE_CACHE_MS = 60_000
-const FAILURE_BACKOFF_MS = 10 * 60_000
-const TIMEOUT_BACKOFF_MS = 60_000
+const FAILURE_BACKOFF_MS = 60_000
+const TRANSIENT_CAP_MS = 5 * 60_000
 const MAX_BACKOFF_MS = 6 * 60 * 60_000
 const MAX_OUTPUT_BYTES = 1024 * 1024
 const USAGE_AGENT = 'codingns-usage'
@@ -83,6 +83,7 @@ export class AntigravitySubscriptionService {
   private observedPlanAt = 0
   private nextReadAt = 0
   private failures = 0
+  issue: QuotaIssue | undefined
 
   constructor(options: AntigravitySubscriptionOptions = {}) {
     this.timeoutMs = options.timeoutMs ?? 20_000
@@ -164,7 +165,7 @@ export class AntigravitySubscriptionService {
         ? await resolveCommandPath('agy', this.runSpawnSync)
         : this.resolveCommand()
       if (this.lifetime.signal.aborted) return null
-      if (command === null) return this.fail()
+      if (command === null) return this.fail('missing')
       directory = await mkdtemp(join(tmpdir(), 'codingns-agy-usage-'))
       const agentDirectory = join(directory, '.agents', 'agents', USAGE_AGENT)
       await mkdir(agentDirectory, { recursive: true })
@@ -193,8 +194,8 @@ export class AntigravitySubscriptionService {
       const result = await this.runUsageCommand(command, directory, env, logFile)
       if (this.lifetime.signal.aborted) return null
       // Refusals win even if a partial quota table was printed before the error.
-      if (isAntigravityUsageRefusal(result.stdout, result.stderr)) return this.fail(MAX_BACKOFF_MS, true)
-      if (result.timedOut) return this.fail(TIMEOUT_BACKOFF_MS)
+      if (isAntigravityUsageRefusal(result.stdout, result.stderr)) return this.fail('auth')
+      if (result.timedOut) return this.fail('timeout')
       if (result.code !== 0) return this.fail()
       const groups = parseAntigravityUsageOutput(result.stdout)
       if (groups.length === 0) return this.fail()
@@ -210,6 +211,7 @@ export class AntigravitySubscriptionService {
       const nextSnapshot: QuotaSnapshot = { groups, accountName, planType, capturedAt }
       this.failures = 0
       this.nextReadAt = capturedAt + (hasExhaustedQuota(nextSnapshot) ? EXHAUSTED_USAGE_CACHE_MS : USAGE_CACHE_MS)
+      this.issue = undefined
       this.cached = nextSnapshot
       return this.cached
     } catch {
@@ -219,14 +221,17 @@ export class AntigravitySubscriptionService {
     }
   }
 
-  private fail(firstDelay = FAILURE_BACKOFF_MS, refused = false): QuotaSnapshot | null {
+  private fail(issue: QuotaIssue = 'unavailable'): QuotaSnapshot | null {
+    this.issue = issue
+    const refused = issue === 'auth'
     if (refused || (this.cached && this.now() - this.cached.capturedAt >= QUOTA_MAX_AGE_MS)) this.cached = null
     if (refused) {
       this.observedPlanType = null
       this.observedPlanAt = 0
     }
     this.failures += 1
-    this.nextReadAt = this.now() + Math.min(firstDelay * 2 ** Math.min(this.failures - 1, 20), MAX_BACKOFF_MS)
+    this.nextReadAt = this.now() + (refused ? MAX_BACKOFF_MS
+      : Math.min(FAILURE_BACKOFF_MS * 2 ** Math.min(this.failures - 1, 3), TRANSIENT_CAP_MS))
     return this.cached
   }
 

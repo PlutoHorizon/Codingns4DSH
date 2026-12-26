@@ -272,7 +272,7 @@ test('Antigravity CLI name/id fields retain model groups and zero reset times st
   assert.equal(claude?.groups?.[1]?.windows[0]?.label, 'Five Hour Limit Remaining')
 })
 
-test('Antigravity normal failures back off exponentially, cap at 6 hours, and reset after success', async () => {
+test('Antigravity normal failures back off exponentially, cap at 5 minutes, and reset after success', async () => {
   let now = 0
   let calls = 0
   let succeed = false
@@ -280,7 +280,7 @@ test('Antigravity normal failures back off exponentially, cap at 6 hours, and re
     calls += 1
     return stubUsageSpawn(succeed ? USAGE_JSON : 'network error', '', succeed ? 0 : 1)(...args)
   }) as typeof spawn })
-  for (const minutes of [10, 20, 40, 80, 160, 320, 360]) {
+  for (const minutes of [1, 2, 4, 5, 5, 5, 5]) {
     assert.equal(await service.read(), null)
     const before = calls
     now += minutes * MINUTE - 1
@@ -295,14 +295,32 @@ test('Antigravity normal failures back off exponentially, cap at 6 hours, and re
   const stale = await service.read()
   assert.equal(stale?.stale, true)
   const before = calls
-  now += 10 * MINUTE - 1
+  now += MINUTE - 1
   assert.deepEqual(await service.read(), stale)
   assert.equal(calls, before)
   now += 1
   await service.read()
   assert.equal(calls, before + 1)
-  now += 5 * MINUTE
+  now += 14 * MINUTE
   assert.equal(await service.read(), null)
+})
+
+test('Antigravity manual retry bypasses transient backoff and a refusal clears cached quota', async () => {
+  let calls = 0
+  const service = reader({ now: () => 0, spawn: ((...args: Parameters<typeof spawn>) => {
+    calls++
+    return stubUsageSpawn(calls === 1 ? '' : USAGE_JSON, calls === 3 ? 'HTTP 403' : '', calls === 1 ? 1 : 0)(...args)
+  }) as typeof spawn })
+  assert.equal(await service.read(), null)
+  assert.equal(service.issue, 'unavailable')
+  assert.equal(await service.read(), null)
+  assert.equal(calls, 1)
+  assert.ok(await service.read({ refresh: true }))
+  assert.equal(service.issue, undefined)
+  assert.equal(await service.read({ refresh: true }), null)
+  assert.equal(service.issue, 'auth')
+  assert.equal(await service.read(), null)
+  assert.equal(calls, 3)
 })
 
 test('Antigravity authentication and policy refusals halt retries for 6 hours even with partial quotas', async () => {

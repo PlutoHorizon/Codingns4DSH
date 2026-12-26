@@ -1,3 +1,4 @@
+import { quotaIssueKey } from '../shared/contracts/subscription.js'
 import { startSerialPolling } from './serial-polling.js'
 import { createElement, Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
@@ -334,6 +335,7 @@ function CommandCodeSubscriptionSlot(props: SubscriptionSlotProps): ReactElement
     // 未解析的 Magpie 配额必须快速补读：官方余额一旦抢先显示，用户要等到下一次
     // 轮询（默认 5 分钟）或整页刷新才会切到 Magpie。
     let upstreamUnresolved = false
+    let retryQuota = false
     if (sessionRef.current !== sessionId) {
       sessionRef.current = sessionId
       routeKeyRef.current = null
@@ -351,6 +353,7 @@ function CommandCodeSubscriptionSlot(props: SubscriptionSlotProps): ReactElement
     const refresh = async (signal: AbortSignal): Promise<boolean | void> => {
       let routeSignal: AbortSignal | undefined
       let routeChanged = false
+      let selected: string | null = null
       const bypassClientCache = turnCompletedBypassRef.current
       const forceRefresh = forceHostRefreshRef.current
       turnCompletedBypassRef.current = false
@@ -371,6 +374,7 @@ function CommandCodeSubscriptionSlot(props: SubscriptionSlotProps): ReactElement
           return
         }
         if (signal.aborted) return false
+        selected = adapterId
         const cacheKey = JSON.stringify([adapterId, selection.providerId ?? '', selection.modelId ?? '', sessionId, selection.providerSessionId ?? ''])
         routeChanged = routeKeyRef.current !== cacheKey
         if (routeChanged) {
@@ -435,16 +439,23 @@ function CommandCodeSubscriptionSlot(props: SubscriptionSlotProps): ReactElement
             : next
         if (retained?.providerUsage?.stale || (!retained?.providerUsage && !retained?.magpie)) subscriptionUsageCache.delete(cacheKey)
         else if (retained !== null) subscriptionUsageCache.set(cacheKey, { usage: retained, capturedAt: Date.now() })
+        retryQuota = adapterId === 'antigravity' && retained?.issue !== 'auth'
+          && !retained?.magpie && (!retained?.providerUsage || retained.providerUsage.stale === true)
         upstreamUnresolved = shouldResolveMagpieQuota(retained?.magpie)
         if (active) setSnapshot(retained)
       } catch {
-        if (signal.aborted || routeSignal?.aborted === true) return false
+        if (routeSignal?.aborted || !active) return false
+        retryQuota = selected === 'antigravity'
         if (active) {
           // A temporary Host/Web failure must not make the compact entry
           // disappear. A later poll will replace the retained snapshot.
-          if (routeChanged || snapshotRef.current === null) {
-            setEligible(false)
-            setSnapshot(null)
+          if (!routeChanged && snapshotRef.current?.providerUsage && (selected === 'codex' || selected === 'antigravity')) {
+            const previous = snapshotRef.current
+            setSnapshot({ ...previous, providerUsage: { ...previous.providerUsage!, stale: true } })
+          } else if (routeChanged || snapshotRef.current === null) {
+            setEligible(selected !== null)
+            setSnapshot(signal.aborted && selected !== null
+              ? { providerUsage: null, magpie: null, issue: 'timeout' } : null)
           }
         }
         return false
@@ -456,7 +467,8 @@ function CommandCodeSubscriptionSlot(props: SubscriptionSlotProps): ReactElement
     const pollIntervalMs = Math.max(0, intervalMins) * 60_000
     const poll = startSerialPolling(refresh, pollIntervalMs, {
       timeoutMs: 30_000,
-      getIntervalMs: () => upstreamUnresolved ? Math.min(pollIntervalMs, MAGPIE_QUOTA_RETRY_MS) : pollIntervalMs,
+      getIntervalMs: () => upstreamUnresolved ? Math.min(pollIntervalMs, MAGPIE_QUOTA_RETRY_MS)
+        : retryQuota ? Math.min(pollIntervalMs, 60_000) : pollIntervalMs,
     })
     refreshRef.current = poll.refresh
     return () => {
@@ -573,7 +585,16 @@ function CommandCodeSubscriptionSlot(props: SubscriptionSlotProps): ReactElement
   useDismissOnOutsidePointer(rootRef, open, () => setOpen(false), { portal: magpieRequestsDialogRef })
   useDismissOnOutsidePointer(resetDialogRef, resetOpen && !resetPending, closeResetDialog)
 
-  if (!eligible || snapshot === null) return null
+  if (!eligible) return null
+  if ((adapterId === 'codex' || adapterId === 'antigravity') && !snapshot?.magpie &&
+      (!snapshot?.providerUsage || (snapshot.providerUsage.stale && clock - Date.parse(snapshot.providerUsage.capturedAt) >= QUOTA_MAX_AGE_MS))) {
+    const reason = t(quotaIssueKey(snapshot?.issue))
+    return createElement('button', {
+      type: 'button', disabled: loading, onClick: requestManualRefresh, style: subscriptionTriggerStyle,
+      title: loading ? t('usage.quotaLoading') : reason + ' · ' + t('usage.overviewRefresh'),
+    }, loading ? t('usage.quotaLoading') : reason + ' · ' + t('usage.quotaRetry'))
+  }
+  if (snapshot === null) return null
   if (snapshot.magpie !== null) {
     const magpie = snapshot.magpie
     const readout = resolveMagpieTriggerReadout(magpie)
@@ -1421,7 +1442,8 @@ function normalizeSubscriptionSnapshot(value: unknown): CliSubscriptionSnapshot 
   if ('providerUsage' in value || 'magpie' in value) {
     const providerUsage = isRecord(value.providerUsage) ? value.providerUsage as unknown as CliSubscriptionUsage : null
     const magpie = isRecord(value.magpie) ? value.magpie as unknown as MagpieUsageSnapshot : null
-    return { providerUsage, magpie }
+    const issue = value.issue
+    return { providerUsage, magpie, ...(issue === 'auth' || issue === 'missing' || issue === 'timeout' || issue === 'unavailable' ? { issue } : {}) }
   }
   // Compatibility with Hosts that returned the provider usage directly.
   return { providerUsage: value as unknown as CliSubscriptionUsage, magpie: null }

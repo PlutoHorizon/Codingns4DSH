@@ -184,6 +184,27 @@ test('Grok 官方 OAuth 订阅优先于已配置的自定义上游', async () =>
   assert.equal(customUpstreamCalls, 0)
 })
 
+test('Codex quota discovery respects an invalid explicit CLI override even when PATH works', async t => {
+  const key = 'CODINGNS_AGENT_CODEX_PATH'
+  const previous = process.env[key]
+  t.after(() => {
+    if (previous === undefined) delete process.env[key]
+    else process.env[key] = previous
+  })
+  process.env[key] = join(tmpdir(), 'missing-codex-' + process.pid, 'codex.exe')
+  await withoutOpenAiBaseUrl(async () => {
+    let launches = 0
+    const service = new CodexSubscriptionService({
+      homeDirectory: '/definitely/missing',
+      spawnSync: (() => ({ status: 0, stdout: 'codex 1.0.0', stderr: '' })) as never,
+      spawn: () => { launches++; throw new Error('unexpected launch') },
+    })
+    assert.equal(await service.read(), null)
+    await assert.rejects(service.reset(), /Codex CLI/)
+    assert.equal(launches, 0)
+  })
+})
+
 test('Codex 订阅快照映射重置次数、到期明细与点数余额', async () => {
   await withoutOpenAiBaseUrl(async () => {
     const methods: string[] = []

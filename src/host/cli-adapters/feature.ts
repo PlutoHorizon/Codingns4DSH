@@ -184,6 +184,12 @@ export function createCliAdaptersFeature(options: {
         })
       }
       let subscriptions: Pick<ProviderSubscriptionService, 'read' | 'reset'> = options.subscriptions ?? buildSubscriptions(context.services.settings?.get())
+      const quotaIssue = (id: string) => {
+        if (!(subscriptions instanceof ProviderSubscriptionService)) return {}
+        const issue = id === 'codex' ? subscriptions.codex.issue
+          : id === 'antigravity' ? subscriptions.antigravity.issue : undefined
+        return issue ? { issue } : {}
+      }
       const subscriptionOverview = new SubscriptionOverviewService({
         // The overview is often the first catalog consumer on a fresh Stage0
         // process. `registry.catalog()` intentionally reports adapters as
@@ -868,7 +874,7 @@ export function createCliAdaptersFeature(options: {
               subscription.refresh ? { refresh: true } : undefined,
             )
             if (subscription.refresh) subscriptionOverview.invalidate()
-            return { providerUsage, magpie: null }
+            return { providerUsage, magpie: null, ...(providerUsage === null ? quotaIssue(subscription.adapterId) : {}) }
           }
           case 'subscription/overview': {
             const record = asRecord(payload)
@@ -878,10 +884,11 @@ export function createCliAdaptersFeature(options: {
               const adapterName = typeof record?.adapterName === 'string' && record.adapterName.trim() !== ''
                 ? record.adapterName.trim()
                 : undefined
-              return subscriptionOverview.readAdapter(singleAdapterId, {
+              const result = await subscriptionOverview.readAdapter(singleAdapterId, {
                 refresh: record?.refresh === true,
                 ...(adapterName === undefined ? {} : { adapterName }),
               })
+              return result.status === 'empty' ? { ...result, ...quotaIssue(singleAdapterId) } : result
             }
             return subscriptionOverview.read({ refresh: record?.refresh === true })
           }
