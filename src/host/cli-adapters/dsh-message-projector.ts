@@ -1,3 +1,4 @@
+import { CompactionProjection } from './compaction-projection.js'
 import { toCliProviderId } from '../../shared/cli-provider-route.js'
 import { isUnattendedFullAccessPermission } from '../../shared/native-approval-modes.js'
 import type {
@@ -98,6 +99,7 @@ export class CodingNsDshMessageProjector {
   private textText = ''
   /** Decide buffering once per block so settings changes cannot split its deltas. */
   private readonly translatedBlocks = new Set<number>()
+  private readonly compaction = new CompactionProjection()
   private finished = false
   /** 只要收到正文、工具、usage 或交互事件，就说明 Provider 确实产出了结果。 */
   private receivedProviderEvent = false
@@ -268,13 +270,22 @@ export class CodingNsDshMessageProjector {
         this.writePlan(event.items)
         return []
       case 'context-compaction':
-        this.options.nativeSessions?.appendCompactionEvent?.(this.options.sessionId, {
+        if (this.options.signal?.aborted) {
+          this.compaction.close()
+          return []
+        }
+        this.compaction.push({
           ...event,
           provider: event.provider ?? this.options.adapterId,
           model: event.model ?? this.options.modelId ?? this.options.adapterId,
+        }, part => {
+          const { nativeSessions, sessionId } = this.options
+          if (part.phase === 'start' && this.ownerTurn !== undefined && nativeSessions?.activeTurn?.(sessionId) !== this.ownerTurn) return false
+          return nativeSessions?.appendCompactionEvent?.(sessionId, part)
         })
         return []
       case 'finish':
+        this.compaction.close()
         const closed = [
           ...(await this.closeMessageBlock('reasoning')),
           ...(await this.closeMessageBlock('text')),

@@ -1,3 +1,4 @@
+import { CompactionProjection } from './compaction-projection.js'
 import { randomUUID } from 'node:crypto'
 import { hasNativeStepNoticeInput } from './native-step-input.js'
 import { isNativeApprovalMode } from '../../shared/native-approval-modes.js'
@@ -888,28 +889,34 @@ export class CodingNsCliAdapterRegistry {
     if (!config.providerSessionId) throw new CodingNsRpcError('CODINGNS_CLI_INVALID_SESSION', 'There is no provider conversation to compact yet.')
     this.executingSessions.set(sessionId, config.adapterId)
     let sourceEventSeq: number | undefined
+    const projection = new CompactionProjection()
+    const compactSignal = AbortSignal.any([signal, this.lifetime.signal])
     try {
       const result = await driver.compact({
         sessionId, providerSessionId: config.providerSessionId,
         ...(cwd === undefined ? {} : { cwd }),
         ...(config.modelId === undefined ? {} : { modelId: config.modelId }),
         ...(config.effortId === undefined ? {} : { effortId: config.effortId }),
-        signal: AbortSignal.any([signal, this.lifetime.signal]),
-        onCompactionEvent: event => {
-          try {
-            const bridge = this.nativeSessions
-            if (!bridge?.appendCompactionEvent?.(sessionId, { ...event,
-              provider: event.provider ?? config.adapterId, model: event.model ?? config.modelId ?? config.adapterId,
-              ...(sourceCommandId === undefined ? {} : { sourceCommandId }),
-            })) return
-            if (event.phase === 'summary') {
-              const session = bridge.get(sessionId) as { snapshotEvents?(): readonly unknown[] } | undefined
-              const summary = [...session?.snapshotEvents?.() ?? []].reverse().find(candidate => isRecord(candidate)
-                && candidate.type === 'compaction/summary' && isRecord(candidate.data)
-                && candidate.data.compactionId === event.compactionId)
-              if (isRecord(summary) && typeof summary.seq === 'number') sourceEventSeq = summary.seq
-            }
-          } catch { /* Display projection must not interrupt native maintenance. */ }
+        signal: compactSignal,
+        onCompactionEvent: part => {
+          if (compactSignal.aborted) return
+          projection.push(part, event => {
+            try {
+              const bridge = this.nativeSessions
+              if (!bridge?.appendCompactionEvent?.(sessionId, { ...event,
+                provider: event.provider ?? config.adapterId, model: event.model ?? config.modelId ?? config.adapterId,
+                ...(sourceCommandId === undefined ? {} : { sourceCommandId }),
+              })) return
+              if (event.phase === 'summary') {
+                const session = bridge.get(sessionId) as { snapshotEvents?(): readonly unknown[] } | undefined
+                const summary = [...session?.snapshotEvents?.() ?? []].reverse().find(candidate => isRecord(candidate)
+                  && candidate.type === 'compaction/summary' && isRecord(candidate.data)
+                  && candidate.data.compactionId === event.compactionId)
+                if (isRecord(summary) && typeof summary.seq === 'number') sourceEventSeq = summary.seq
+              }
+            } catch { return false }
+            return true
+          })
         },
       })
       // Until the next real usage report, do not present pre-compaction usage as current.
@@ -919,6 +926,7 @@ export class CodingNsCliAdapterRegistry {
       }
       return { ...result, ...(sourceEventSeq === undefined ? {} : { sourceEventSeq }) }
     } finally {
+      projection.close()
       this.executingSessions.delete(sessionId)
     }
   }

@@ -56,3 +56,38 @@ test('accepted ZCode compaction cannot report success when its completion wait t
     assert.equal(projected.some(e => e.phase === 'summary'), false)
   } finally { clearInterval(keepAlive); driver.dispose() }
 })
+
+import { CodingNsDshMessageProjector } from '../data/build/dist/host/cli-adapters/dsh-message-projector.js'
+import { CompactionProjection } from '../data/build/dist/host/cli-adapters/compaction-projection.js'
+
+for (const phase of ['start','summary'] as const) {
+  test('user stop after compaction/' + phase + ' cannot strand a native transaction', async () => {
+    const {events,bridge} = bridgeFixture(true)
+    const controller = new AbortController()
+    const projector = new CodingNsDshMessageProjector({ sessionId:'s', adapterId:'codex', nativeSessions:bridge, signal:controller.signal })
+    const base = { type:'context-compaction', compactionId:'stop' } as const
+    await projector.push({...base,phase:'start'})
+    if (phase === 'summary') await projector.push({...base,phase,summary:'discard incomplete checkpoint'})
+    // DSH can commit turn/end without consuming even one more provider event.
+    assert.equal(events.length,4)
+    controller.abort()
+    events.push({type:'turn/end',seq:4,data:{turn:1,reason:{kind:'aborted',reason:{kind:'user'}}}})
+    await projector.push({...base,phase:'end'})
+    assert.equal(events.length,5)
+  })
+}
+
+test('maintenance discards late events and closes once even if summary projection throws', () => {
+  const parts:string[]=[]
+  const project = new CompactionProjection()
+  const send=(phase:'start'|'summary'|'end',compactionId='a')=> project.push({type:'context-compaction',phase,compactionId,summary:'s'},e=>{
+    parts.push(e.phase)
+    if(e.phase==='summary') throw Error('observer failed')
+    return true
+  })
+  send('start');send('start');send('summary');send('end','other')
+  assert.deepEqual(parts,[])
+  assert.throws(()=>send('end'),/observer/)
+  send('end');send('start','b');project.close();send('end','b')
+  assert.deepEqual(parts,['start','summary','end'])
+})
