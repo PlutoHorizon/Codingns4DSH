@@ -221,6 +221,8 @@ export interface WorkspaceSessionEnhancementSettings {
   enableSessionDeletion: boolean
   /** 是否在 Desktop 应用左上角的收起侧边栏按钮旁显示页面刷新按钮；浏览器里不显示。 */
   showDesktopRefreshButton: boolean
+  /** 是否在桌面展开态把左侧栏顶部面板与工作区列表合并为同一条滚动条，并吸顶工作区标题。 */
+  unifySidebarScroll: boolean
   /** 插件本地保存的快捷会话条目。 */
   quickPhrases: QuickPhrase[]
   /** 内置快捷会话是否已经完成首次初始化；仅用于兼容旧配置。 */
@@ -482,15 +484,37 @@ export interface LanAccessDshLoginSettings {
 }
 
 export const CODINGNS_SETTINGS_NAMESPACE = 'codingns'
-/** DSH 配置表单可能使用的插件 entry id；scoped 包名是当前 Bundle 的正式 ID。 */
+/** 当前（DSH More Agents）包名对应的设置 entry id。 */
+export const CODINGNS_CURRENT_SETTINGS_ENTRY_ID = '@jingyi0605/dsh-more-agents'
+/** 改名前的包名；只用来读取老用户留下的设置，新设置不会再写到这里。 */
+export const CODINGNS_LEGACY_SETTINGS_ENTRY_ID = '@jingyi0605/codingns4dsh'
+/**
+ * DSH 配置表单可能使用的插件 entry id，按优先级从高到低排列。
+ *
+ * 新包 id 在最前；旧 id 保留，保证老用户没迁完配置、或回退到旧包时仍能找到设置。
+ * `CODINGNS_SETTINGS_NAMESPACE` 是 DSH 0.1.x 的 namespace，保持不变。
+ */
 export const CODINGNS_SETTINGS_ENTRY_IDS = [
-  '@jingyi0605/codingns4dsh',
+  CODINGNS_CURRENT_SETTINGS_ENTRY_ID,
+  CODINGNS_LEGACY_SETTINGS_ENTRY_ID,
   'codingns4dsh',
   CODINGNS_SETTINGS_NAMESPACE,
 ] as const
 
 export function isCodingNsSettingsEntryId(value: unknown): value is typeof CODINGNS_SETTINGS_ENTRY_IDS[number] {
   return typeof value === 'string' && (CODINGNS_SETTINGS_ENTRY_IDS as readonly string[]).includes(value)
+}
+
+/**
+ * 按 `CODINGNS_SETTINGS_ENTRY_IDS` 的优先级挑选设置条目。
+ * 不依赖 DSH 返回顺序，Host 与 Client 因此总是选中同一个条目。
+ */
+export function pickCodingNsSettingsEntry<T extends { readonly ns: string }>(items: readonly T[]): T | undefined {
+  for (const id of CODINGNS_SETTINGS_ENTRY_IDS) {
+    const found = items.find((item) => item.ns === id)
+    if (found !== undefined) return found
+  }
+  return undefined
 }
 
 export const CODINGNS_CONTROL_BASE_URL_FIELD = 'controlBaseUrl'
@@ -541,6 +565,7 @@ export const DEFAULT_WORKSPACE_SESSION_ENHANCEMENT_SETTINGS: WorkspaceSessionEnh
   rememberConversationRightbarRatio: false,
   enableSessionDeletion: false,
   showDesktopRefreshButton: true,
+  unifySidebarScroll: false,
   quickPhrases: DEFAULT_QUICK_PHRASES.map((phrase) => ({ ...phrase })),
   quickPhrasesSeeded: true,
 }

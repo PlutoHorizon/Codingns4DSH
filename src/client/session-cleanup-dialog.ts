@@ -5,6 +5,7 @@ import {
   SESSION_CLEANUP_WORKSPACE_NONE,
   type SessionCleanupArchiveFilter,
   type SessionCleanupClearFinishedJobsResult,
+  type SessionCleanupEvictMemoryResult,
   type SessionCleanupItem,
   type SessionCleanupJobView,
   type SessionCleanupListJobsResult,
@@ -701,7 +702,9 @@ export function SessionCleanupDialog({
   const [trashList, setTrashList] = useState<SessionCleanupListTrashResult | null>(null)
   const [jobs, setJobs] = useState<readonly SessionCleanupJobView[]>([])
   const [jobsTrashCount, setJobsTrashCount] = useState<number | null>(null)
-  const [loading, setLoading] = useState<boolean>(false)
+  const [catalogLoading, setCatalogLoading] = useState<boolean>(false)
+  const [trashLoading, setTrashLoading] = useState<boolean>(false)
+  const [jobsLoading, setJobsLoading] = useState<boolean>(false)
   const [submitting, setSubmitting] = useState<boolean>(false)
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
 
@@ -717,8 +720,12 @@ export function SessionCleanupDialog({
   const [purgeConfirm, setPurgeConfirm] = useState<{ readonly trashIds?: readonly string[]; readonly emptyAll?: boolean; readonly count: number } | null>(null)
   const [expandedJobIds, setExpandedJobIds] = useState<ReadonlySet<string>>(() => new Set())
   const [cancellingJobId, setCancellingJobId] = useState<string | null>(null)
+  const [evictingMemory, setEvictingMemory] = useState<boolean>(false)
+  const [evictingSessionId, setEvictingSessionId] = useState<string | null>(null)
 
-  const jobsPollInFlightRef = useRef(false)
+  const jobsPollPromiseRef = useRef<Promise<void> | null>(null)
+  const catalogRequestSeqRef = useRef(0)
+  const trashRequestSeqRef = useRef(0)
   const seenRemovedIdsRef = useRef<Set<string>>(new Set())
   const activeJobsMapRef = useRef<Map<string, SessionCleanupJobView>>(new Map())
 
@@ -747,10 +754,12 @@ export function SessionCleanupDialog({
   }, [workspaceId, archiveFilter, adapterId, query, timePreset, customFrom, customTo])
 
   const loadCatalog = useCallback(async (opts?: { readonly silent?: boolean }): Promise<void> => {
-    if (!opts?.silent) setLoading(true)
+    const seq = ++catalogRequestSeqRef.current
+    if (!opts?.silent) setCatalogLoading(true)
     if (!opts?.silent) setErrorMessage(null)
     try {
       const res = await services.rpc.call(CODINGNS_RPC_CHANNEL, 'sessionCleanup/list', buildListRequest())
+      if (seq !== catalogRequestSeqRef.current) return
       if (!res.ok) {
         if (!opts?.silent) setErrorMessage(res.error.message)
         return
@@ -761,17 +770,21 @@ export function SessionCleanupDialog({
       const visibleIds = new Set(value.items.map((item) => item.sessionId))
       setSelectedSessionIds((prev) => new Set([...prev].filter((id) => visibleIds.has(id))))
     } catch (cause) {
-      if (!opts?.silent) setErrorMessage(cause instanceof Error ? cause.message : String(cause))
+      if (seq === catalogRequestSeqRef.current && !opts?.silent) {
+        setErrorMessage(cause instanceof Error ? cause.message : String(cause))
+      }
     } finally {
-      if (!opts?.silent) setLoading(false)
+      if (seq === catalogRequestSeqRef.current && !opts?.silent) setCatalogLoading(false)
     }
   }, [services.rpc, buildListRequest])
 
   const loadTrash = useCallback(async (opts?: { readonly silent?: boolean }): Promise<void> => {
-    if (!opts?.silent) setLoading(true)
+    const seq = ++trashRequestSeqRef.current
+    if (!opts?.silent) setTrashLoading(true)
     if (!opts?.silent) setErrorMessage(null)
     try {
       const res = await services.rpc.call(CODINGNS_RPC_CHANNEL, 'sessionCleanup/listTrash', {})
+      if (seq !== trashRequestSeqRef.current) return
       if (!res.ok) {
         if (!opts?.silent) setErrorMessage(res.error.message)
         return
@@ -782,11 +795,18 @@ export function SessionCleanupDialog({
       const existingIds = new Set(value.items.map((item) => item.trashId))
       setSelectedTrashIds((prev) => new Set([...prev].filter((id) => existingIds.has(id))))
     } catch (cause) {
-      if (!opts?.silent) setErrorMessage(cause instanceof Error ? cause.message : String(cause))
+      if (seq === trashRequestSeqRef.current && !opts?.silent) {
+        setErrorMessage(cause instanceof Error ? cause.message : String(cause))
+      }
     } finally {
-      if (!opts?.silent) setLoading(false)
+      if (seq === trashRequestSeqRef.current && !opts?.silent) setTrashLoading(false)
     }
   }, [services.rpc])
+
+  const loadCatalogRef = useRef(loadCatalog)
+  loadCatalogRef.current = loadCatalog
+  const loadTrashRef = useRef(loadTrash)
+  loadTrashRef.current = loadTrash
 
   const applyJobsUpdate = useCallback((nextJobs: readonly SessionCleanupJobView[]): void => {
     setJobs(nextJobs)
@@ -805,7 +825,7 @@ export function SessionCleanupDialog({
     }
     activeJobsMapRef.current = nextActiveMap
 
-    // Propagate newly trashed session IDs from active or just-finished jobs to DSH's native sidebar.
+    // Propagate newly trashed session IDs locally (O(1) per ID without per-ID RPC storms).
     const newlyRemoved: string[] = []
     for (const job of [...nextActiveMap.values(), ...finishedNow]) {
       if (job.kind !== 'trash') continue
@@ -814,7 +834,7 @@ export function SessionCleanupDialog({
           seenRemovedIdsRef.current.add(sid)
           newlyRemoved.push(sid)
           uiRefresh.clearMainViewIfMatching(sid)
-          uiRefresh.refreshSessionList(sid)
+          uiRefresh.notifySessionRemoved(sid)
         }
       }
     }
@@ -823,9 +843,11 @@ export function SessionCleanupDialog({
     }
 
     if (finishedNow.length > 0) {
+      let needsSidebarResync = false
       let restoredAny = false
       for (const job of finishedNow) {
         const kindLabel = t(`sessionCleanup.jobKind.${job.kind}`)
+        if ((job.kind === 'trash' || job.kind === 'restore') && job.succeeded > 0) needsSidebarResync = true
         if (job.kind === 'restore' && job.succeeded > 0) restoredAny = true
         if (job.status === 'failed') {
           notify({
@@ -853,33 +875,49 @@ export function SessionCleanupDialog({
           })
         }
       }
+      if (needsSidebarResync) {
+        uiRefresh.refreshSessionListNow()
+      }
       if (restoredAny) {
-        uiRefresh.refreshSessionList('__codingns_restore_refresh__')
         onSessionsChanged?.([])
       }
-      void loadCatalog({ silent: true })
-      void loadTrash({ silent: true })
+      void loadCatalogRef.current({ silent: true })
+      void loadTrashRef.current({ silent: true })
     }
-  }, [loadCatalog, loadTrash, notify, onActiveJobsChange, onSessionsChanged, t, uiRefresh])
+  }, [notify, onActiveJobsChange, onSessionsChanged, t, uiRefresh])
 
   const loadJobs = useCallback(async (opts?: { readonly silent?: boolean }): Promise<void> => {
-    if (jobsPollInFlightRef.current) return
-    jobsPollInFlightRef.current = true
-    if (!opts?.silent) setLoading(true)
-    try {
-      const res = await services.rpc.call(CODINGNS_RPC_CHANNEL, 'sessionCleanup/listJobs', {})
-      if (!res.ok) {
-        if (!opts?.silent) setErrorMessage(res.error.message)
-        return
+    if (jobsPollPromiseRef.current !== null) {
+      if (opts?.silent) return
+      setJobsLoading(true)
+      try {
+        await jobsPollPromiseRef.current
+      } finally {
+        setJobsLoading(false)
       }
-      const value = res.value as SessionCleanupListJobsResult
-      setJobsTrashCount(value.trashSummary.count)
-      applyJobsUpdate(value.jobs)
-    } catch (cause) {
-      if (!opts?.silent) setErrorMessage(cause instanceof Error ? cause.message : String(cause))
+      return
+    }
+    if (!opts?.silent) setJobsLoading(true)
+    const run = (async (): Promise<void> => {
+      try {
+        const res = await services.rpc.call(CODINGNS_RPC_CHANNEL, 'sessionCleanup/listJobs', {})
+        if (!res.ok) {
+          if (!opts?.silent) setErrorMessage(res.error.message)
+          return
+        }
+        const value = res.value as SessionCleanupListJobsResult
+        setJobsTrashCount(value.trashSummary.count)
+        applyJobsUpdate(value.jobs)
+      } catch (cause) {
+        if (!opts?.silent) setErrorMessage(cause instanceof Error ? cause.message : String(cause))
+      }
+    })()
+    jobsPollPromiseRef.current = run
+    try {
+      await run
     } finally {
-      jobsPollInFlightRef.current = false
-      if (!opts?.silent) setLoading(false)
+      if (jobsPollPromiseRef.current === run) jobsPollPromiseRef.current = null
+      if (!opts?.silent) setJobsLoading(false)
     }
   }, [services.rpc, applyJobsUpdate])
 
@@ -1110,6 +1148,48 @@ export function SessionCleanupDialog({
     }
   }
 
+  const releaseMemorySessions = async (sessionIds: readonly string[], singleSessionId?: string): Promise<void> => {
+    if (sessionIds.length === 0) return
+    setEvictingMemory(true)
+    setEvictingSessionId(singleSessionId ?? null)
+    setErrorMessage(null)
+    try {
+      const res = await services.rpc.call(CODINGNS_RPC_CHANNEL, 'sessionCleanup/evictMemory', { sessionIds })
+      if (!res.ok) {
+        setErrorMessage(res.error.message)
+        return
+      }
+      const value = res.value as SessionCleanupEvictMemoryResult
+      if (!value.supported) {
+        notify({ kind: 'info', message: t('sessionCleanup.releaseMemoryUnsupported') })
+        return
+      }
+      if (value.evictedCount > 0) {
+        uiRefresh.refreshSessionListNow()
+      }
+      if (value.evictedCount > 0 && value.skippedRunningCount === 0 && value.failedCount === 0) {
+        notify({ kind: 'success', message: t('sessionCleanup.releaseMemoryToastSuccess', { count: String(value.evictedCount) }) })
+      } else if (value.evictedCount > 0 || value.skippedRunningCount > 0 || value.failedCount > 0) {
+        notify({
+          kind: value.failedCount > 0 ? 'info' : 'success',
+          message: t('sessionCleanup.releaseMemoryToastPartial', {
+            evicted: String(value.evictedCount),
+            skipped: String(value.skippedRunningCount),
+            failed: String(value.failedCount),
+          }),
+        })
+      } else {
+        notify({ kind: 'info', message: t('sessionCleanup.releaseMemoryToastNone') })
+      }
+      await loadCatalog({ silent: true })
+    } catch (cause) {
+      setErrorMessage(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setEvictingMemory(false)
+      setEvictingSessionId(null)
+    }
+  }
+
   const items = catalog?.items ?? []
   const trashItems = trashList?.items ?? []
   const trashCount = jobsTrashCount ?? trashList?.items.length ?? catalog?.trashSummary.count ?? 0
@@ -1122,7 +1202,16 @@ export function SessionCleanupDialog({
   const selectedSubagents = selectedItems.reduce((sum, item) => sum + item.subagentCount, 0)
   const selectedDshBytes = selectedItems.reduce((sum, item) => sum + item.dshBytes, 0)
   const selectedExtBytes = selectedItems.reduce((sum, item) => sum + (item.externalBytes ?? 0), 0)
-  const selectedActiveCount = selectedItems.filter((item) => item.active).length
+  const selectedAutoEvictCount = selectedItems.filter((item) => item.active && item.canEvictMemory === true).length
+  const selectedActiveCount = selectedItems.filter((item) => item.active && item.canEvictMemory !== true).length
+  const evictableIds = useMemo(
+    () => items.filter((item) => item.canEvictMemory === true).map((item) => item.sessionId),
+    [items],
+  )
+  const selectedEvictableIds = useMemo(
+    () => selectedItems.filter((item) => item.canEvictMemory === true).map((item) => item.sessionId),
+    [selectedItems],
+  )
   const allSessionsSelected = items.length > 0 && selectedSessionIds.size === items.length
   const allTrashSelected = trashItems.length > 0 && selectedTrashIds.size === trashItems.length
   const finishedJobCount = jobs.length - activeJobCount
@@ -1181,7 +1270,7 @@ export function SessionCleanupDialog({
             className: 'codingns-cleanup-icon-btn',
             'aria-label': t('sessionCleanup.refresh'),
             title: t('sessionCleanup.refresh'),
-            disabled: loading,
+            disabled: tab === 'sessions' ? catalogLoading : tab === 'trash' ? trashLoading : jobsLoading,
             onClick: () => {
               if (tab === 'sessions') void loadCatalog()
               else if (tab === 'trash') void loadTrash()
@@ -1390,6 +1479,9 @@ export function SessionCleanupDialog({
               previewLoading && createElement('span', { style: { fontSize: uiFontSize(11.5), color: dshThemeColor.labelTertiary } },
                 t('sessionCleanup.previewLoading'),
               ),
+              (preview?.autoEvictCount ?? selectedAutoEvictCount) > 0 && createElement('span', { style: { fontSize: uiFontSize(12), color: dshThemeColor.accent } },
+                t('sessionCleanup.previewAutoEvictInfo', { count: String(preview?.autoEvictCount ?? selectedAutoEvictCount) }),
+              ),
               (preview?.skippedActiveCount ?? selectedActiveCount) > 0 && createElement('span', { style: { color: dshThemeColor.warning } },
                 t('sessionCleanup.previewActiveWarning', { count: String(preview?.skippedActiveCount ?? selectedActiveCount) }),
               ),
@@ -1414,15 +1506,17 @@ export function SessionCleanupDialog({
           // Unified list box
           createElement('div', { className: 'codingns-cleanup-list-box' },
             createElement('div', { className: 'codingns-cleanup-list-scroll' },
-              loading
+              catalogLoading
                 ? createElement('div', { className: 'codingns-cleanup-empty' }, t('sessionCleanup.loading'))
                 : items.length === 0
                   ? createElement('div', { className: 'codingns-cleanup-empty' }, t('sessionCleanup.emptySessions'))
                   : items.map((item) => renderSessionRow({
                     item,
                     checked: selectedSessionIds.has(item.sessionId),
-                    disabled: submitting || catalog?.backendSupported === false,
+                    disabled: submitting || evictingMemory || catalog?.backendSupported === false,
+                    evicting: evictingSessionId === item.sessionId,
                     onToggle: () => toggleSessionSelection(item.sessionId),
+                    onEvictMemory: () => { void releaseMemorySessions([item.sessionId], item.sessionId) },
                     t,
                   })),
             ),
@@ -1456,8 +1550,8 @@ export function SessionCleanupDialog({
 
           createElement('div', { className: 'codingns-cleanup-list-box' },
             createElement('div', { className: 'codingns-cleanup-list-scroll' },
-              loading
-                ? createElement('div', { className: 'codingns-cleanup-empty' }, t('sessionCleanup.loading'))
+              trashLoading
+                ? createElement('div', { className: 'codingns-cleanup-empty' }, t('sessionCleanup.loadingTrash'))
                 : trashItems.length === 0
                   ? createElement('div', { className: 'codingns-cleanup-empty' }, t('sessionCleanup.trashEmpty'))
                   : trashItems.map((entry) => renderTrashRow({
@@ -1477,8 +1571,8 @@ export function SessionCleanupDialog({
         tab === 'tasks' && createElement('div', { style: { display: 'flex', flexDirection: 'column', gap: 10, minHeight: 0, flex: 1 } },
           createElement('div', { className: 'codingns-cleanup-list-box' },
             createElement('div', { className: 'codingns-cleanup-list-scroll' },
-              loading && jobs.length === 0
-                ? createElement('div', { className: 'codingns-cleanup-empty' }, t('sessionCleanup.loading'))
+              jobsLoading && jobs.length === 0
+                ? createElement('div', { className: 'codingns-cleanup-empty' }, t('sessionCleanup.loadingTasks'))
                 : jobs.length === 0
                   ? createElement('div', { className: 'codingns-cleanup-empty' }, t('sessionCleanup.tasksEmpty'))
                   : jobs.map((job) => renderJobCard({
@@ -1522,17 +1616,30 @@ export function SessionCleanupDialog({
               createElement('span', null, t('sessionCleanup.includeExternal')),
             ),
           ),
-          createElement('div', { style: { display: 'flex', alignItems: 'center', gap: 12 } },
+          createElement('div', { style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' } },
             selectedSessionIds.size > 0 && createElement('span', {
               style: { fontSize: uiFontSize(12), color: dshThemeColor.labelSecondary, fontVariantNumeric: 'tabular-nums' },
             }, t('sessionCleanup.selectedSummary', {
               count: String(selectedSessionIds.size),
               size: formatBytes(selectedSessionBytes),
             })),
+            (selectedEvictableIds.length > 0 || evictableIds.length > 0) && createElement('button', {
+              type: 'button',
+              className: 'codingns-cleanup-btn',
+              disabled: submitting || evictingMemory,
+              onClick: () => {
+                const targets = selectedEvictableIds.length > 0 ? selectedEvictableIds : evictableIds
+                void releaseMemorySessions(targets)
+              },
+            }, evictingMemory
+              ? t('sessionCleanup.releasingMemory')
+              : selectedEvictableIds.length > 0
+                ? t('sessionCleanup.releaseMemorySelected', { count: String(selectedEvictableIds.length) })
+                : t('sessionCleanup.releaseMemoryAll', { count: String(evictableIds.length) })),
             createElement('button', {
               type: 'button',
               className: 'codingns-cleanup-btn codingns-cleanup-btn-primary',
-              disabled: submitting || selectedSessionIds.size === 0 || catalog?.backendSupported === false,
+              disabled: submitting || evictingMemory || selectedSessionIds.size === 0 || catalog?.backendSupported === false,
               onClick: () => { void openTrashPreview() },
             }, submitting ? t('sessionCleanup.movingToTrash') : t('sessionCleanup.moveToTrash')),
           ),
@@ -1810,17 +1917,34 @@ function renderJobCard(input: {
   )
 }
 
+function formatActiveReasons(
+  reasons: readonly string[],
+  t: ReturnType<typeof useCodingNsTranslator>,
+): string {
+  if (reasons.length === 0) return ''
+  const labels = reasons.map((reason) => {
+    const key = `sessionCleanup.reason.${reason}`
+    const translated = t(key)
+    return translated === key ? reason : translated
+  })
+  return [...new Set(labels)].join(' / ')
+}
+
 function renderSessionRow(input: {
   readonly item: SessionCleanupItem
   readonly checked: boolean
   readonly disabled: boolean
+  readonly evicting: boolean
   readonly onToggle: () => void
+  readonly onEvictMemory: () => void
   readonly t: ReturnType<typeof useCodingNsTranslator>
 }): ReactElement {
-  const { item, checked, disabled, onToggle, t } = input
+  const { item, checked, disabled, evicting, onToggle, onEvictMemory, t } = input
   const timeText = item.archived && item.archivedAt !== null
     ? t('sessionCleanup.archivedAtLabel', { time: formatTime(item.archivedAt) })
     : t('sessionCleanup.updatedAtLabel', { time: formatTime(item.updatedAt) })
+  const isMemoryResidentOnly = item.active && item.memoryResidentOnly === true
+  const activeReasonsText = formatActiveReasons(item.activeReasons, t)
 
   return createElement('label', {
     key: item.sessionId,
@@ -1842,7 +1966,15 @@ function renderSessionRow(input: {
         item.archived && createElement('span', { className: 'codingns-cleanup-pill codingns-cleanup-pill-subtle' }, t('sessionCleanup.badgeArchived')),
         item.archivedAtSource === 'estimated' && createElement('span', { className: 'codingns-cleanup-pill codingns-cleanup-pill-subtle' }, t('sessionCleanup.badgeEstimated')),
         item.subagentCount > 0 && createElement('span', { className: 'codingns-cleanup-pill codingns-cleanup-pill-subtle' }, t('sessionCleanup.badgeSubagents', { count: String(item.subagentCount) })),
-        item.active && createElement('span', { className: 'codingns-cleanup-pill codingns-cleanup-pill-warn' }, t('sessionCleanup.badgeActive')),
+        isMemoryResidentOnly
+          ? createElement('span', {
+            className: 'codingns-cleanup-pill codingns-cleanup-pill-accent',
+            title: t('sessionCleanup.badgeMemoryResidentTooltip'),
+          }, t('sessionCleanup.badgeMemoryResident'))
+          : item.active && createElement('span', {
+            className: 'codingns-cleanup-pill codingns-cleanup-pill-warn',
+            title: activeReasonsText !== '' ? t('sessionCleanup.badgeActiveTooltip', { reasons: activeReasonsText }) : undefined,
+          }, t('sessionCleanup.badgeActive')),
       ),
       createElement('div', { className: 'codingns-cleanup-row-meta' },
         createElement('span', null, timeText),
@@ -1851,6 +1983,16 @@ function renderSessionRow(input: {
       ),
     ),
     createElement('div', { className: 'codingns-cleanup-row-right' },
+      item.canEvictMemory === true && createElement('button', {
+        type: 'button',
+        className: 'codingns-cleanup-btn codingns-cleanup-btn-sm',
+        disabled,
+        onClick: (event: { preventDefault(): void; stopPropagation(): void }) => {
+          event.preventDefault()
+          event.stopPropagation()
+          onEvictMemory()
+        },
+      }, evicting ? t('sessionCleanup.releasingMemory') : t('sessionCleanup.releaseMemoryRow')),
       createElement('span', { className: 'codingns-cleanup-size' }, formatBytes(item.dshBytes)),
     ),
   )

@@ -1,7 +1,7 @@
 import { QUOTA_MAX_AGE_MS } from '../../shared/contracts/subscription.js'
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, statSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir, userInfo } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { execFile, spawn, spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import type { CliSubscriptionCredits, CliSubscriptionGroup, CliSubscriptionGroupWindow, CliSubscriptionProvider, CliSubscriptionQuotaWindowKind, CliSubscriptionResetOutcome, CliSubscriptionResetResult, CliSubscriptionUsage, CliSubscriptionWindow, DeepseekBalance, DeepseekUsage, Sub2ApiDailyUsage, Sub2ApiModelUsage, Sub2ApiUsage, Sub2ApiUsagePoint } from '../../shared/contracts/subscription.js'
@@ -48,7 +48,7 @@ export class ProviderSubscriptionService {
     const shared = options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }
     this.commandCode = options.commandCode
     this.codex = new CodexSubscriptionService({ ...shared, ...options.codex })
-    this.claudeCode = new ClaudeCodeSubscriptionService({ ...shared, ...options.claudeCode })
+    this.claudeCode = options.claudeCodeService ?? new ClaudeCodeSubscriptionService({ ...shared, ...options.claudeCode })
     this.opencode = new OpenCodeSubscriptionService(options.opencode)
     this.sub2api = new Sub2ApiUsageService({ ...shared, ...options.sub2api })
     this.newApi = new NewApiSubscriptionService({ ...shared, ...options.newApi })
@@ -78,7 +78,7 @@ export class ProviderSubscriptionService {
     // Grok Build 的 OAuth 登录代表官方 SuperGrok 订阅，即使本机同时保留了
     // GROK_BASE_URL/XAI_BASE_URL 之类的自定义上游配置，也必须先展示官方订阅窗口。
     // 否则自定义上游只要能返回余额，就会在官方读取器执行前截获结果。
-    if (adapterId === 'grok') return this.readGrokFirst(providerId)
+    if (adapterId === 'grok') return this.readGrokFirst(providerId, options)
     if (adapterId === 'codex' || adapterId === 'claude-code' || adapterId === 'opencode' || adapterId === 'command-code' || adapterId === 'codebuddy' || adapterId === 'workbuddy') {
       return this.readSub2ApiFirst(adapterId, providerId, modelId, options)
     }
@@ -88,13 +88,17 @@ export class ProviderSubscriptionService {
     }
   }
 
-  /** 消耗一次官方订阅重置；仅官方 Codex 订阅支持，第三方上游必须显式拒绝。 */
+  /** 消耗一次官方订阅重置；仅官方 Codex / Claude Code 订阅支持，第三方上游必须显式拒绝。 */
   async reset(adapterId: string, providerId?: string): Promise<CliSubscriptionResetResult> {
-    if (adapterId !== 'codex') throw new Error('当前 Agent 不支持重置订阅')
-    if (this.sub2api.hasThirdPartySource(adapterId, providerId) || this.newApi.hasSource(adapterId, providerId)) {
-      throw new Error('Codex 正在使用第三方上游，无法重置官方订阅')
+    if (adapterId !== 'codex' && adapterId !== 'claude-code') throw new Error('当前 Agent 不支持重置订阅')
+    if (
+      this.sub2api.hasThirdPartySource(adapterId, providerId)
+      || this.newApi.hasSource(adapterId, providerId)
+      || this.resolveR4Source(adapterId, providerId) !== undefined
+    ) {
+      throw new Error(`${adapterId === 'codex' ? 'Codex' : 'Claude Code'} 正在使用第三方上游，无法重置官方订阅`)
     }
-    return this.codex.reset()
+    return adapterId === 'codex' ? this.codex.reset() : this.claudeCode.reset()
   }
 
   private async readDsh(providerId?: string): Promise<CliSubscriptionUsage | null> {
@@ -123,20 +127,20 @@ export class ProviderSubscriptionService {
     // 统一分类后只调用一个读取器；已分类来源临时失败时不切换协议。
     const customUpstream = await this.readCustomUpstream(adapterId, providerId)
     if (customUpstream !== null) return customUpstream.usage
-    if (adapterId === 'codex') return this.codex.read(modelId).then((usage) => usage === null ? null : withProvider(usage, identifyModelProvider({ name: 'openai-codex' }), ''))
+    if (adapterId === 'codex') return this.codex.read(modelId, options).then((usage) => usage === null ? null : withProvider(usage, identifyModelProvider({ name: 'openai-codex' }), ''))
     if (adapterId === 'claude-code') return this.claudeCode.read(options).then((usage) => usage === null ? null : withProvider(usage, identifyModelProvider({ name: 'anthropic' }), ''))
-    if (adapterId === 'grok') return this.grok.read().then((usage) => usage === null ? null : withProvider(usage, identifyModelProvider({ name: 'xai' }), ''))
+    if (adapterId === 'grok') return this.grok.read(options).then((usage) => usage === null ? null : withProvider(usage, identifyModelProvider({ name: 'xai' }), ''))
     if (adapterId === 'command-code') return this.commandCode?.read() ?? null
     if (adapterId === 'codebuddy' || adapterId === 'workbuddy') return this.codebuddy.read(adapterId)
     return null
   }
 
-  private async readGrokFirst(providerId?: string): Promise<CliSubscriptionUsage | null> {
+  private async readGrokFirst(providerId?: string, options?: SubscriptionReadOptions): Promise<CliSubscriptionUsage | null> {
     // R4 按来源域名识别，不能先被本机 Grok OAuth 读取器短路；其它自定义来源仍保持
     // 官方 Grok 订阅优先，避免自定义余额覆盖 SuperGrok 订阅。
     const r4Source = this.resolveR4Source('grok', providerId)
     if (r4Source !== undefined) return this.r4.read(r4Source)
-    const official = await this.grok.read()
+    const official = await this.grok.read(options)
     if (official !== null) return withProvider(official, identifyModelProvider({ name: 'xai' }), '')
     return (await this.readCustomUpstream('grok', providerId))?.usage ?? null
   }
@@ -224,6 +228,8 @@ export interface ProviderSubscriptionOptions {
   readonly antigravity?: AntigravitySubscriptionOptions
   /** Reuse the Host-owned reader when other subscription readers are rebuilt. */
   readonly antigravityService?: AntigravitySubscriptionService
+  /** Reuse the Host-owned Claude Code reader to retain usage cache and 429 backoff across rebuilds. */
+  readonly claudeCodeService?: ClaudeCodeSubscriptionService
   /** 所有读取器共用的网络超时（毫秒）；单项服务显式给出时优先。 */
   readonly timeoutMs?: number
 }
@@ -455,10 +461,29 @@ export interface CodexSubscriptionOptions {
   readonly spawnSync?: typeof spawnSync
   readonly spawn?: typeof spawn
   readonly timeoutMs?: number
+  readonly cacheTtlMs?: number
+  readonly now?: () => number
+}
+
+const CODEX_USAGE_CACHE_TTL_MS = 60_000
+
+interface CodexRawSnapshot {
+  readonly capturedAt: number
+  readonly stale?: boolean
+  readonly rateLimitsResult: unknown
+  readonly accountResult: unknown
+  readonly freshUntil: number
 }
 
 export class CodexSubscriptionService implements SubscriptionReader {
-  private lastQuota: { result: unknown; capturedAt: number; identity: string } | null = null
+  private identity?: string
+
+  private invalidate(): void {
+    this.generation++
+    this.cached = null
+    this.pending = null
+    this.issue = undefined
+  }
   private generation = 0
 
   private authRevision(): string {
@@ -474,7 +499,11 @@ export class CodexSubscriptionService implements SubscriptionReader {
   private readonly timeoutMs: number
   private readonly homeDirectory: string
   issue: QuotaIssue | undefined
+  private readonly cacheTtlMs: number
+  private readonly now: () => number
   private command: string | null = null
+  private cached: CodexRawSnapshot | null = null
+  private pending: Promise<CodexRawSnapshot | null> | null = null
 
   constructor(options: CodexSubscriptionOptions = {}) {
     this.binaries = options.binaries
@@ -482,6 +511,8 @@ export class CodexSubscriptionService implements SubscriptionReader {
     this.runSpawn = options.spawn ?? spawn
     this.timeoutMs = options.timeoutMs ?? 8_000
     this.homeDirectory = options.homeDirectory ?? (process.env.CODEX_HOME ?? join(homedir(), '.codex'))
+    this.cacheTtlMs = options.cacheTtlMs ?? CODEX_USAGE_CACHE_TTL_MS
+    this.now = options.now ?? Date.now
   }
 
   private async resolveCommand(): Promise<string | null> {
@@ -490,14 +521,36 @@ export class CodexSubscriptionService implements SubscriptionReader {
     return result.command
   }
 
-  async read(modelId?: string): Promise<CliSubscriptionUsage | null> {
-    const generation = ++this.generation
-    this.issue = undefined
+  async read(modelId?: string, options?: SubscriptionReadOptions): Promise<CliSubscriptionUsage | null> {
+    const identity = this.authRevision()
+    if (this.identity !== identity) {
+      this.invalidate()
+      this.identity = identity
+    }
     if (hasThirdPartyCodexConfig(this.homeDirectory)) {
-      this.lastQuota = null
+      this.invalidate()
       return null
     }
-    const identity = this.authRevision()
+    const nowMs = this.now()
+    if (options?.refresh !== true && this.cached !== null && nowMs < this.cached.freshUntil) {
+      return this.formatSnapshot(this.cached, modelId)
+    }
+    if (this.pending !== null) {
+      const shared = await this.pending
+      return shared === null ? null : this.formatSnapshot(shared, modelId)
+    }
+    const request = this.fetchRawSnapshot(++this.generation, identity)
+    this.pending = request
+    try {
+      const snapshot = await request
+      return snapshot === null ? null : this.formatSnapshot(snapshot, modelId)
+    } finally {
+      if (this.pending === request) this.pending = null
+    }
+  }
+
+  private async fetchRawSnapshot(generation: number, identity: string): Promise<CodexRawSnapshot | null> {
+    this.issue = undefined
     let timedOut = false
     try {
       this.command ??= await this.resolveCommand()
@@ -511,47 +564,58 @@ export class CodexSubscriptionService implements SubscriptionReader {
       try {
         await rpc.request('initialize', { clientInfo: { name: 'codingns4dsh', version: '0.1.1' }, capabilities: {} }, { signal: controller.signal })
         rpc.notify('initialized', {})
-        const [result, accountResult] = await Promise.all([
+        const [rateLimitsResult, accountResult] = await Promise.all([
           rpc.request('account/rateLimits/read', {}, { signal: controller.signal }),
           rpc.request('account/read', {}, { signal: controller.signal }).catch(() => null),
         ])
-        const snapshot = normalizeCodexSnapshot(result, modelId)
-        if (generation === this.generation) {
-          this.lastQuota = snapshot && identity === this.authRevision() ? { result, capturedAt: Date.parse(snapshot.capturedAt), identity } : null
+        if (generation !== this.generation || identity !== this.authRevision()) return null
+        this.cached = null
+        if (normalizeCodexSnapshot(rateLimitsResult, undefined) === null) return null
+        const raw: CodexRawSnapshot = {
+          capturedAt: this.now(),
+          rateLimitsResult,
+          accountResult,
+          freshUntil: this.now() + Math.min(QUOTA_MAX_AGE_MS, Math.max(0, this.cacheTtlMs)),
         }
-        if (snapshot === null) return null
-        const account = extractCodexAccountIdentity(accountResult)
-        return {
-          ...snapshot,
-          planType: snapshot.planType ?? account.planType,
-          ...(account.accountName === null ? {} : { accountName: account.accountName }),
-        }
+        this.cached = raw
+        return raw
       } finally {
         clearTimeout(timer)
         rpc.dispose()
       }
     } catch (error) {
-      const last = this.lastQuota
+      if (generation !== this.generation) return null
+      const last = this.cached
       const message = String(error)
       const denied = /\b(?:401|403)\b|unauthori|forbidden|authenticat|sign in|login|logged in|invalid.grant|invalid.token|expired.token|verification required/i.test(message)
       const transient = timedOut || /timeout|timed out|network|fetch failed|econn|eai_again|connection|socket|\b(?:429|5\d\d)\b/i.test(message)
-      if (generation === this.generation) {
-        this.issue = denied ? 'auth' : timedOut || /timeout|timed out/i.test(message) ? 'timeout' : 'unavailable'
-        if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') this.command = null
-      }
-      if (denied || !transient || !last || last.identity !== this.authRevision() || Date.now() - last.capturedAt >= QUOTA_MAX_AGE_MS) {
-        if (generation === this.generation) this.lastQuota = null
+      this.issue = denied ? 'auth' : timedOut || /timeout|timed out/i.test(message) ? 'timeout' : 'unavailable'
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') this.command = null
+      if (denied || !transient || !last || identity !== this.authRevision() || this.now() - last.capturedAt >= QUOTA_MAX_AGE_MS) {
+        this.cached = null
         return null
       }
-      const usage = normalizeCodexSnapshot(last.result, modelId)
-      return usage && { ...usage, stale: true, resetCredits: null, capturedAt: new Date(last.capturedAt).toISOString() }
+      this.cached = { ...last, freshUntil: 0, stale: true }
+      return this.cached
+    }
+  }
+
+  private formatSnapshot(raw: CodexRawSnapshot, modelId?: string): CliSubscriptionUsage | null {
+    const snapshot = normalizeCodexSnapshot(raw.rateLimitsResult, modelId)
+    if (snapshot === null) return null
+    const account = extractCodexAccountIdentity(raw.accountResult)
+    return {
+      ...snapshot,
+      capturedAt: new Date(raw.capturedAt).toISOString(),
+      ...(raw.stale ? { stale: true, resetCredits: null } : {}),
+      planType: snapshot.planType ?? account.planType,
+      ...(account.accountName === null ? {} : { accountName: account.accountName }),
     }
   }
 
   /** 消耗一次 Codex 官方重置券；凭据始终留在 Codex 侧，Host 只中转协议结果。 */
   async reset(): Promise<CliSubscriptionResetResult> {
-    this.generation++
-    this.lastQuota = null
+    this.invalidate()
     if (hasThirdPartyCodexConfig(this.homeDirectory)) throw new Error('Codex 使用第三方配置，无法重置官方订阅')
     this.command ??= await this.resolveCommand()
     if (this.command === null) throw new Error('未找到 Codex CLI，无法重置订阅')
@@ -584,22 +648,41 @@ export interface ClaudeCodeSubscriptionOptions {
   readonly now?: () => number
   /** 读取系统钥匙串里的凭据 JSON；默认仅 macOS 实际读取。 */
   readonly readKeychain?: (service: string, timeoutMs: number) => Promise<string | null>
+  /** Claude Code 客户端 User-Agent；Anthropic 依赖它识别 CLI surface 以返回 cedar_ember 重置卡。 */
+  readonly userAgent?: string
+  /** 可选的 Host 本地缓存文件；只保存脱敏用量快照、账号哈希与 429 退避时间，永不落盘凭据。 */
+  readonly cacheFilePath?: string
 }
 
 const CLAUDE_USAGE_CACHE_TTL_MS = 60_000
 const CLAUDE_RATE_LIMIT_MIN_BACKOFF_MS = 30_000
 const CLAUDE_RATE_LIMIT_DEFAULT_BACKOFF_MS = 60_000
-const CLAUDE_RATE_LIMIT_MAX_BACKOFF_MS = 5 * 60_000
+const CLAUDE_RATE_LIMIT_MAX_BACKOFF_MS = 60 * 60_000
+const CLAUDE_PERSISTED_CACHE_MAX_AGE_MS = 24 * 60 * 60_000
+const CLAUDE_CLI_USER_AGENT = 'claude-cli/2.1.352 (external, cli)'
+
+interface PersistedClaudeUsageState {
+  readonly version: 1
+  readonly authFingerprint: string
+  readonly usage: CliSubscriptionUsage | null
+  readonly freshUntil: number
+  readonly backoffUntil: number
+  readonly savedAt: number
+}
 
 export class ClaudeCodeSubscriptionService implements SubscriptionReader {
   private readonly homeDirectory: string
   private readonly keychainService: string
   private readonly readKeychain: (service: string, timeoutMs: number) => Promise<string | null>
   private readonly request: FetchLike
-  private readonly timeoutMs: number
+  private timeoutMs: number
   private readonly cacheTtlMs: number
   private readonly now: () => number
+  private readonly userAgent: string
+  private readonly cacheFilePath: string | undefined
+  private cacheLoaded = false
   private cached: { readonly usage: CliSubscriptionUsage; readonly freshUntil: number; readonly authFingerprint: string } | null = null
+  private pending: { readonly authFingerprint: string; readonly promise: Promise<CliSubscriptionUsage | null> } | null = null
   private backoffUntil = 0
   private backoffFingerprint: string | null = null
 
@@ -612,6 +695,80 @@ export class ClaudeCodeSubscriptionService implements SubscriptionReader {
     this.timeoutMs = options.timeoutMs ?? 8_000
     this.cacheTtlMs = options.cacheTtlMs ?? CLAUDE_USAGE_CACHE_TTL_MS
     this.now = options.now ?? Date.now
+    this.userAgent = textValue(options.userAgent) ?? CLAUDE_CLI_USER_AGENT
+    this.cacheFilePath = textValue(options.cacheFilePath) ?? undefined
+  }
+
+  setTimeoutMs(timeoutMs: number): void {
+    if (Number.isFinite(timeoutMs) && timeoutMs > 0) this.timeoutMs = timeoutMs
+  }
+
+  private ensureCacheLoaded(nowMs: number): void {
+    if (this.cacheLoaded) return
+    this.cacheLoaded = true
+    if (this.cacheFilePath === undefined || !existsSync(this.cacheFilePath)) return
+    const raw = readJson(this.cacheFilePath)
+    if (raw === null || raw.version !== 1) return
+    const authFingerprint = textValue(raw.authFingerprint)
+    if (authFingerprint === null) return
+    const freshUntil = numberValue(raw.freshUntil) ?? 0
+    const backoffUntil = numberValue(raw.backoffUntil) ?? 0
+    if (backoffUntil > nowMs) {
+      this.backoffUntil = backoffUntil
+      this.backoffFingerprint = authFingerprint
+    }
+    const candidateUsage = recordValue(raw.usage) as CliSubscriptionUsage | null
+    if (candidateUsage === null || !hasSubscriptionWindow(candidateUsage)) return
+    const savedAt = numberValue(raw.savedAt)
+    const fallbackCapturedAt = typeof candidateUsage.capturedAt === 'string' ? Date.parse(candidateUsage.capturedAt) : Number.NaN
+    const anchorMs = savedAt ?? fallbackCapturedAt
+    const withinMaxAge = Number.isFinite(anchorMs) && nowMs - anchorMs >= 0 && nowMs - anchorMs < CLAUDE_PERSISTED_CACHE_MAX_AGE_MS
+    if (nowMs < backoffUntil || nowMs < freshUntil || withinMaxAge) {
+      this.cached = {
+        usage: candidateUsage,
+        freshUntil,
+        authFingerprint,
+      }
+    }
+  }
+
+  private persistCache(): void {
+    if (this.cacheFilePath === undefined) return
+    const nowMs = this.now()
+    const activeBackoff = this.backoffUntil > nowMs && this.backoffFingerprint !== null
+    const authFingerprint = this.cached?.authFingerprint ?? (activeBackoff ? this.backoffFingerprint : null)
+    if (authFingerprint === null) {
+      try {
+        if (existsSync(this.cacheFilePath)) unlinkSync(this.cacheFilePath)
+      } catch {
+        // Ignore cache cleanup errors.
+      }
+      return
+    }
+    const payload: PersistedClaudeUsageState = {
+      version: 1,
+      authFingerprint,
+      usage: this.cached?.usage ?? null,
+      freshUntil: this.cached?.freshUntil ?? 0,
+      backoffUntil: activeBackoff ? this.backoffUntil : 0,
+      savedAt: nowMs,
+    }
+    const tempPath = `${this.cacheFilePath}.${process.pid}.${randomUUID()}.tmp`
+    try {
+      mkdirSync(dirname(this.cacheFilePath), { recursive: true })
+      writeFileSync(tempPath, `${JSON.stringify(payload)}\n`, { encoding: 'utf8', mode: 0o600 })
+      renameSync(tempPath, this.cacheFilePath)
+    } catch {
+      try { if (existsSync(tempPath)) unlinkSync(tempPath) } catch { /* ignore */ }
+    }
+  }
+
+  private clearCacheAndBackoff(): void {
+    const hadState = this.cached !== null || this.backoffUntil > 0 || this.backoffFingerprint !== null
+    this.cached = null
+    this.backoffUntil = 0
+    this.backoffFingerprint = null
+    if (hadState || this.cacheFilePath !== undefined) this.persistCache()
   }
 
   /** macOS 的 Claude Code 把登录凭据存进钥匙串，其他平台写 .credentials.json。 */
@@ -621,72 +778,179 @@ export class ClaudeCodeSubscriptionService implements SubscriptionReader {
     return recordValue(auth?.claudeAiOauth)
   }
 
-  private readAccountName(): string | null {
+  private readAccountProfile(): { readonly accountName: string | null; readonly organizationUuid: string | null } {
     const candidates = [join(this.homeDirectory, '.claude.json')]
     if (this.homeDirectory === join(homedir(), '.claude')) {
       candidates.push(join(homedir(), '.claude.json'))
     }
+    let accountName: string | null = null
+    let organizationUuid: string | null = null
     for (const filePath of candidates) {
       const config = readJson(filePath)
       const oauthAccount = recordValue(config?.oauthAccount)
-      const name = textValue(oauthAccount?.emailAddress ?? oauthAccount?.email ?? oauthAccount?.displayName ?? oauthAccount?.fullName)
-      if (name !== null) return name
+      if (accountName === null) {
+        accountName = textValue(oauthAccount?.emailAddress ?? oauthAccount?.email ?? oauthAccount?.displayName ?? oauthAccount?.fullName)
+      }
+      if (organizationUuid === null) {
+        organizationUuid = textValue(oauthAccount?.organizationUuid ?? oauthAccount?.organization_uuid)
+      }
+      if (accountName !== null && organizationUuid !== null) break
     }
-    return null
+    return { accountName, organizationUuid }
+  }
+
+  private authFingerprint(token: string, accountName: string | null): string {
+    return createHash('sha256').update(token).update('\0').update(accountName ?? '').digest('hex')
+  }
+
+  private claudeHeaders(token: string, jsonBody = false): Record<string, string> {
+    return {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/json',
+      ...(jsonBody ? { 'Content-Type': 'application/json' } : {}),
+      'anthropic-beta': 'oauth-2025-04-20',
+      'User-Agent': this.userAgent,
+    }
   }
 
   async read(options?: SubscriptionReadOptions): Promise<CliSubscriptionUsage | null> {
+    const nowMs = this.now()
+    this.ensureCacheLoaded(nowMs)
     if (hasThirdPartyClaudeConfig(this.homeDirectory)) {
-      this.cached = null
-      this.backoffUntil = 0
-      this.backoffFingerprint = null
+      this.clearCacheAndBackoff()
       return null
     }
     const oauth = await this.readOauth()
     const token = textValue(oauth?.accessToken)
     if (token === null) {
-      this.cached = null
-      this.backoffUntil = 0
-      this.backoffFingerprint = null
+      this.clearCacheAndBackoff()
       return null
     }
-    const accountName = this.readAccountName()
-    const authFingerprint = createHash('sha256').update(token).update('\0').update(accountName ?? '').digest('hex')
+    const { accountName } = this.readAccountProfile()
+    const authFingerprint = this.authFingerprint(token, accountName)
+    let switchedAccount = false
     if (this.cached !== null && this.cached.authFingerprint !== authFingerprint) {
       this.cached = null
+      switchedAccount = true
     }
     if (this.backoffFingerprint !== null && this.backoffFingerprint !== authFingerprint) {
       this.backoffUntil = 0
       this.backoffFingerprint = null
+      switchedAccount = true
     }
-    const nowMs = this.now()
-    if (options?.refresh !== true && this.cached !== null && (nowMs < this.cached.freshUntil || nowMs < this.backoffUntil)) {
+    if (switchedAccount) this.persistCache()
+    // Active 429/5xx rate-limit backoff for the same account must never be bypassed by refresh: true.
+    if (nowMs < this.backoffUntil) {
+      return this.cached?.usage ?? null
+    }
+    if (options?.refresh !== true && this.cached !== null && nowMs < this.cached.freshUntil) {
       return this.cached.usage
     }
-    if (options?.refresh !== true && nowMs < this.backoffUntil) {
-      return null
+    if (this.pending !== null && this.pending.authFingerprint === authFingerprint) {
+      return this.pending.promise
     }
-    const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs)
+    const request = this.fetchUsage(token, oauth, accountName, authFingerprint)
+    this.pending = { authFingerprint, promise: request }
     try {
-      const response = await this.request('https://api.anthropic.com/api/oauth/usage', {
-        headers: {
-          Authorization: `Bearer ${token}`,
-          Accept: 'application/json',
-          'anthropic-beta': 'oauth-2025-04-20',
-        },
+      return await request
+    } finally {
+      if (this.pending?.promise === request) this.pending = null
+    }
+  }
+
+  /** 消耗一张 Claude Code 官方重置卡（cedar_ember）；凭据只在 Host 侧使用。 */
+  async reset(): Promise<CliSubscriptionResetResult> {
+    this.ensureCacheLoaded(this.now())
+    if (hasThirdPartyClaudeConfig(this.homeDirectory)) throw new Error('Claude Code 使用第三方配置，无法重置官方订阅')
+    const oauth = await this.readOauth()
+    const token = textValue(oauth?.accessToken)
+    if (token === null) throw new Error('未找到 Claude Code 官方登录凭据，无法重置订阅')
+    const profile = this.readAccountProfile()
+    const authFingerprint = this.authFingerprint(token, profile.accountName)
+    let grantId = this.cached !== null && this.cached.authFingerprint === authFingerprint
+      ? textValue(this.cached.usage.resetCredits?.credits[0]?.id)
+      : null
+    if (grantId === null) {
+      const latest = await this.read({ refresh: true })
+      grantId = textValue(latest?.resetCredits?.credits[0]?.id)
+    }
+    if (grantId === null) return { outcome: 'noCredit' }
+    const orgUuid = textValue(oauth?.organizationUuid ?? oauth?.organization_uuid)
+      ?? profile.organizationUuid
+      ?? await this.fetchOrganizationUuid(token)
+    if (orgUuid === null) throw new Error('无法确认 Claude Code 所属组织，无法重置订阅')
+
+    this.cached = null
+    this.persistCache()
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), Math.max(this.timeoutMs, 20_000))
+    try {
+      const response = await this.request(`https://api.anthropic.com/api/organizations/${encodeURIComponent(orgUuid)}/reset_rate_limits`, {
+        method: 'POST',
+        headers: this.claudeHeaders(token, true),
+        body: JSON.stringify({
+          program: 'cedar_ember',
+          grant_id: grantId,
+          request_id: randomUUID(),
+        }),
         signal: controller.signal,
       })
       if (!response.ok) {
         if (response.status === 401 || response.status === 403) {
-          this.cached = null
-          this.backoffUntil = 0
-          this.backoffFingerprint = null
+          throw new Error('Claude Code 鉴权失败，无法重置订阅')
+        }
+        if (response.status === 429) {
+          throw new Error('Claude Code 重置请求过于频繁，请稍后重试')
+        }
+        throw new Error(`Claude Code 重置订阅失败（HTTP ${response.status}）`)
+      }
+      return { outcome: normalizeClaudeResetOutcome(await response.json()) }
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  private async fetchOrganizationUuid(token: string): Promise<string | null> {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs)
+    try {
+      const response = await this.request('https://api.anthropic.com/api/oauth/profile', {
+        headers: this.claudeHeaders(token),
+        signal: controller.signal,
+      })
+      if (!response.ok) return null
+      const body = recordValue(await response.json())
+      return textValue(recordValue(body?.organization)?.uuid)
+    } catch {
+      return null
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  private async fetchUsage(
+    token: string,
+    oauth: Record<string, any> | null,
+    accountName: string | null,
+    authFingerprint: string,
+  ): Promise<CliSubscriptionUsage | null> {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs)
+    try {
+      const response = await this.request('https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1', {
+        headers: this.claudeHeaders(token),
+        signal: controller.signal,
+      })
+      if (!response.ok) {
+        if (response.status === 401 || response.status === 403) {
+          this.clearCacheAndBackoff()
           return null
         }
         if (response.status === 429 || response.status >= 500) {
-          this.backoffUntil = this.now() + parseRetryAfterMs(response.headers?.get?.('retry-after'))
+          const nowMs = this.now()
+          this.backoffUntil = nowMs + parseRetryAfterMs(response.headers?.get?.('retry-after'), nowMs)
           this.backoffFingerprint = authFingerprint
+          this.persistCache()
           return this.cached?.usage ?? null
         }
         return this.cached?.usage ?? null
@@ -700,6 +964,7 @@ export class ClaudeCodeSubscriptionService implements SubscriptionReader {
         freshUntil: this.now() + Math.max(0, this.cacheTtlMs),
         authFingerprint,
       }
+      this.persistCache()
       return snapshot
     } catch {
       return this.cached?.usage ?? null
@@ -709,7 +974,7 @@ export class ClaudeCodeSubscriptionService implements SubscriptionReader {
   }
 }
 
-function parseRetryAfterMs(headerValue: string | null | undefined): number {
+function parseRetryAfterMs(headerValue: string | null | undefined, nowMs: number = Date.now()): number {
   const trimmed = headerValue?.trim() ?? ''
   if (trimmed === '') return CLAUDE_RATE_LIMIT_DEFAULT_BACKOFF_MS
   const seconds = Number(trimmed)
@@ -718,7 +983,7 @@ function parseRetryAfterMs(headerValue: string | null | undefined): number {
   }
   const dateMs = Date.parse(trimmed)
   if (Number.isFinite(dateMs)) {
-    const delta = dateMs - Date.now()
+    const delta = dateMs - nowMs
     if (delta > 0) {
       return Math.min(CLAUDE_RATE_LIMIT_MAX_BACKOFF_MS, Math.max(CLAUDE_RATE_LIMIT_MIN_BACKOFF_MS, delta))
     }
@@ -816,8 +1081,11 @@ export interface GrokSubscriptionOptions {
   readonly fetch?: FetchLike
   readonly timeoutMs?: number
   readonly credentials?: readonly string[]
+  readonly cacheTtlMs?: number
+  readonly now?: () => number
 }
 
+const GROK_USAGE_CACHE_TTL_MS = 60_000
 const GROK_BILLING_ENDPOINT = 'https://grok.com/grok_api_v2.GrokBuildBilling/GetGrokCreditsConfig'
 const GROK_SETTINGS_ENDPOINT = 'https://cli-chat-proxy.grok.com/v1/settings'
 const GROK_OIDC_SCOPE_PREFIX = 'https://auth.x.ai::'
@@ -835,16 +1103,64 @@ export class GrokSubscriptionService implements SubscriptionReader {
   private readonly request: FetchLike
   private readonly timeoutMs: number
   private readonly credentialPaths: readonly string[]
+  private readonly cacheTtlMs: number
+  private readonly now: () => number
+  private cached: { readonly usage: CliSubscriptionUsage; readonly freshUntil: number; readonly authFingerprint: string } | null = null
+  private pending: { readonly authFingerprint: string; readonly promise: Promise<CliSubscriptionUsage | null> } | null = null
+  private backoffUntil = 0
+  private backoffFingerprint: string | null = null
 
   constructor(options: GrokSubscriptionOptions = {}) {
     this.request = options.fetch ?? fetch
     this.timeoutMs = options.timeoutMs ?? 15_000
     this.credentialPaths = options.credentials ?? defaultGrokCredentialPaths()
+    this.cacheTtlMs = options.cacheTtlMs ?? GROK_USAGE_CACHE_TTL_MS
+    this.now = options.now ?? Date.now
   }
 
-  async read(): Promise<CliSubscriptionUsage | null> {
+  async read(options?: SubscriptionReadOptions): Promise<CliSubscriptionUsage | null> {
     const credentials = this.readCredentials()
-    if (credentials === null) return null
+    if (credentials === null) {
+      this.cached = null
+      this.backoffUntil = 0
+      this.backoffFingerprint = null
+      return null
+    }
+    const authFingerprint = createHash('sha256')
+      .update(credentials.token)
+      .update('\0')
+      .update(credentials.accountName ?? '')
+      .digest('hex')
+    if (this.cached !== null && this.cached.authFingerprint !== authFingerprint) {
+      this.cached = null
+    }
+    if (this.backoffFingerprint !== null && this.backoffFingerprint !== authFingerprint) {
+      this.backoffUntil = 0
+      this.backoffFingerprint = null
+    }
+    const nowMs = this.now()
+    if (nowMs < this.backoffUntil) {
+      return this.cached?.usage ?? null
+    }
+    if (options?.refresh !== true && this.cached !== null && nowMs < this.cached.freshUntil) {
+      return this.cached.usage
+    }
+    if (this.pending !== null && this.pending.authFingerprint === authFingerprint) {
+      return this.pending.promise
+    }
+    const request = this.fetchUsage(credentials, authFingerprint)
+    this.pending = { authFingerprint, promise: request }
+    try {
+      return await request
+    } finally {
+      if (this.pending?.promise === request) this.pending = null
+    }
+  }
+
+  private async fetchUsage(
+    credentials: GrokAuthCredentials,
+    authFingerprint: string,
+  ): Promise<CliSubscriptionUsage | null> {
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), this.timeoutMs)
     try {
@@ -863,19 +1179,33 @@ export class GrokSubscriptionService implements SubscriptionReader {
         body: new Uint8Array(5),
         signal: controller.signal,
       })
-      // 鉴权失败与其他 HTTP 错误都不展示陈旧数据；令牌过期时由 Grok CLI 重新登录后恢复。
-      if (!response.ok) return null
+      if (!response.ok) {
+        if (response.status === 401 || response.status === 403) {
+          this.cached = null
+          this.backoffUntil = 0
+          this.backoffFingerprint = null
+          return null
+        }
+        if (response.status === 429 || response.status >= 500) {
+          this.backoffUntil = this.now() + parseRetryAfterMs(response.headers?.get?.('retry-after'))
+          this.backoffFingerprint = authFingerprint
+          return this.cached?.usage ?? null
+        }
+        // 鉴权失败与其他 HTTP 错误都不展示陈旧数据；令牌过期时由 Grok CLI 重新登录后恢复。
+        return null
+      }
       const headerStatus = numberValue(response.headers.get('grpc-status') ?? undefined)
       if (headerStatus !== null && headerStatus !== 0) return null
       const raw = new Uint8Array(await response.arrayBuffer())
       const trailerStatus = numberValue(grpcWebTrailerFields(raw)['grpc-status'])
       if (trailerStatus !== null && trailerStatus !== 0) return null
-      const nowSecs = Math.floor(Date.now() / 1000)
+      const nowMs = this.now()
+      const nowSecs = Math.floor(nowMs / 1000)
       const snapshot = parseGrokBillingPayload(raw, nowSecs)
       if (snapshot === null) return null
       const usedPercent = clamp(snapshot.usedPercent)
       const planType = await this.readPlanType(credentials.token, credentials.isOidc)
-      return {
+      const usage: CliSubscriptionUsage = {
         authenticated: true,
         planType,
         primary: { usedPercent, remainingPercent: 100 - usedPercent, windowDurationMins: grokWindowDurationMins(snapshot.resetsAt, nowSecs), resetsAt: snapshot.resetsAt },
@@ -883,11 +1213,19 @@ export class GrokSubscriptionService implements SubscriptionReader {
         monthly: null,
         rateLimitReachedType: null,
         resetCredits: null,
-        capturedAt: new Date().toISOString(),
+        capturedAt: new Date(nowMs).toISOString(),
         ...(credentials.accountName === null ? {} : { accountName: credentials.accountName }),
       }
+      this.backoffUntil = 0
+      this.backoffFingerprint = null
+      this.cached = {
+        usage,
+        freshUntil: this.now() + Math.max(0, this.cacheTtlMs),
+        authFingerprint,
+      }
+      return usage
     } catch {
-      return null
+      return this.cached?.usage ?? null
     } finally {
       clearTimeout(timer)
     }
@@ -1317,9 +1655,78 @@ function normalizeClaudeSnapshot(value: unknown, planType: string | null, accoun
     // 分组存在时弹层只渲染分组，所以全部模型的两个窗口也要一起放进去。
     ...(modelGroups.length === 0 ? {} : { groups: [claudeAllModelsGroup(primary, secondary), ...modelGroups] }),
     rateLimitReachedType: null,
-    resetCredits: null,
+    resetCredits: normalizeClaudeResetCredits(source.cedar_ember ?? source.cedarEmber),
     capturedAt: new Date().toISOString(),
   }
+}
+
+/** Claude Code 重置卡（cedar_ember）归一化；优先保留 next_grant_id 在首位供重置接口使用。 */
+function normalizeClaudeResetCredits(value: unknown): CliSubscriptionUsage['resetCredits'] {
+  const source = recordValue(value)
+  if (source === null || source.eligible === false) return null
+  const rawGrants = Array.isArray(source.grants) ? source.grants : []
+  const nextGrantId = textValue(source.next_grant_id ?? source.nextGrantId)
+  let availableCount = 0
+  const credits: {
+    readonly id: string | null
+    readonly expiresAt: number | null
+    readonly title: string | null
+    readonly description: string | null
+  }[] = []
+  for (const item of rawGrants) {
+    const grant = recordValue(item)
+    if (grant === null || grant.paused === true) continue
+    const rawLeft = grant.resets_left ?? grant.resetsLeft
+    const resetsLeft = rawLeft === null || rawLeft === undefined ? null : numberValue(rawLeft)
+    if (resetsLeft === null || resetsLeft <= 0) continue
+    availableCount += Math.trunc(resetsLeft)
+    const rawExpiry = grant.ends_at ?? grant.endsAt
+    credits.push({
+      id: textValue(grant.id),
+      expiresAt: rawExpiry === null || rawExpiry === undefined ? null : timestampValue(rawExpiry),
+      title: textValue(grant.label ?? grant.title),
+      description: textValue(grant.description),
+    })
+  }
+  if (availableCount <= 0) return null
+  credits.sort((left, right) => {
+    if (nextGrantId !== null) {
+      if (left.id === nextGrantId && right.id !== nextGrantId) return -1
+      if (right.id === nextGrantId && left.id !== nextGrantId) return 1
+    }
+    const leftExpiry = left.expiresAt ?? Number.MAX_SAFE_INTEGER
+    const rightExpiry = right.expiresAt ?? Number.MAX_SAFE_INTEGER
+    return leftExpiry - rightExpiry
+  })
+  return { availableCount, credits }
+}
+
+function normalizeClaudeResetOutcome(value: unknown): CliSubscriptionResetOutcome {
+  const source = recordValue(value)
+  if (source === null) throw new Error('Claude Code 返回了无法识别的重置结果')
+  const result = textValue(source.result)
+  const reason = textValue(source.reason)
+  if (result === 'reset' || source.reset === true) return 'reset'
+  if (result === 'already_used') return 'alreadyRedeemed'
+  if (result === 'not_limited') return 'nothingToReset'
+  if (result === 'ineligible') {
+    if (reason === 'needs_limit') return 'nothingToReset'
+    if (reason === 'no_grant' || reason === 'unknown_grant' || reason === 'not_next_grant' || reason === 'grant_id_required') {
+      return 'noCredit'
+    }
+    if (reason !== null && (reason.startsWith('blocked_') || reason === 'cannot_clear')) {
+      throw new Error('当前重置卡无法重置所触发的额度窗口')
+    }
+    if (reason === 'surface') {
+      throw new Error('Claude Code 重置接口拒绝当前客户端标识，请升级插件后重试')
+    }
+    throw new Error('当前账号暂不满足重置条件')
+  }
+  if (result === 'cooldown') throw new Error('重置处于冷却期，请稍后重试')
+  if (result === 'rate_limited') throw new Error('Claude Code 重置请求过于频繁，请稍后重试')
+  if (result === 'auth_error') throw new Error('Claude Code 鉴权失败，无法重置订阅')
+  if (result === 'unavailable' || result === 'error') throw new Error('Claude Code 暂时无法重置订阅，请稍后重试')
+  throw new Error('Claude Code 返回了无法识别的重置结果')
 }
 
 /** 与 Claude Code 的钥匙串条目命名一致：自定义配置目录会追加目录哈希。 */

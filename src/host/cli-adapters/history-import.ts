@@ -8,7 +8,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { mkdirSync, chmodSync, existsSync } from 'node:fs'
 import { stat, realpath } from 'node:fs/promises'
 import { join, isAbsolute } from 'node:path'
-import { homedir } from 'node:os'
+import { resolveStateDirectory } from '../state-directory.js'
 import { NativeHistoryReader, historyIssue, digest, sameHistoryLayout, type Transcript, type HistorySnapshot, type HistoryHashCursor } from './native-history-reader.js'
 import { historySession, inspectHistorySession, appendHistoryPage, historyMessageId } from './history-native-projection.js'
 import type { CodingNsNativeSessionBridge } from '../native-session-bridge.js'
@@ -61,7 +61,7 @@ export class HistoryImportService {
   private readonly liveTargets = new Set<string>()
   private readonly finishedTargets = new Set<string>()
   constructor(private readonly native: CodingNsNativeSessionBridge | undefined, private readonly registry: CodingNsCliAdapterRegistry,
-    readonly reader = new NativeHistoryReader(), private readonly root = join(process.env.CODINGNS4DSH_STATE_DIR || join(homedir(), '.config', 'codingns4dsh'), 'history-import')) {}
+    readonly reader = new NativeHistoryReader(), private readonly root = join(resolveStateDirectory(), 'history-import')) {}
   private database() {
     if (this.disposed) throw new Error('历史服务已关闭')
     if (this.db) return this.db

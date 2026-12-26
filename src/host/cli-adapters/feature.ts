@@ -1,4 +1,3 @@
-import { hasNativeStepNoticeInput } from './native-step-input.js'
 import { reconcileGoal } from './goal-round.js'
 import { installHistoryPagination } from './history-pagination.js'
 import { installHistoryPreflight } from './history-preflight.js'
@@ -18,6 +17,7 @@ import { CodingNsExternalTerminalJobRegistry } from './external-terminal-jobs.js
 import { antigravityContextProjection, zcodeContextProjection } from './provider-context-projection.js'
 import { readAntigravityContextDetails } from './antigravity-session-db.js'
 import { HistoryImportService } from './history-import.js'
+import { hasNativeStepNoticeInput, isHumanUserMessage, isInjectedStepNotice, isScheduledDelivery, onlyScheduleMessages } from './native-step-input.js'
 import type { FeatureModule, FeatureResourceScope } from '../../shared/contracts/feature.js'
 import type { CodingNsCliAdapterId, CodingNsCliAttachment, CodingNsCliMessage, CodingNsCliModelCatalog, CodingNsCliSandboxMode, CodingNsCliSessionConfig } from '../../shared/contracts/cli-adapter.js'
 import { readAntigravityOrchestratorSelection } from '../../shared/contracts/antigravity-orchestrator.js'
@@ -47,8 +47,10 @@ import { CliManagementService } from './management.js'
 import { CliUpdateCheckService, type CliUpdateCheckOptions } from './update-check.js'
 import { CodingNsCliSessionStore, createFileCliSessionPersistence, resolveCliSessionsFilePath } from './session-store.js'
 import { CodingNsDshMessageProjector } from './dsh-message-projector.js'
+import { join } from 'node:path'
 import { CommandCodeSubscriptionService } from './command-code-subscription.js'
-import { ProviderSubscriptionService } from './provider-subscription.js'
+import { ClaudeCodeSubscriptionService, ProviderSubscriptionService } from './provider-subscription.js'
+import { resolveStateDirectory } from '../state-directory.js'
 import { SubscriptionOverviewService } from './subscription-overview.js'
 import { attachMagpieSessionNames, MagpieUsageService, magpieAgentForAdapter, magpieUsageAgentAliases, type MagpieContextRequestOptions, type MagpieSessionNameBinding } from './magpie-usage.js'
 import { readDshProviderSource } from './dsh-config.js'
@@ -98,6 +100,7 @@ import { isSessionTranslationInputEnabled } from '../features/session-translatio
 import { translationFailure } from '../features/session-translation-runtime.js'
 import { createDshCapabilityRegistry } from '../../dsh-capabilities/routes.js'
 import type { ConnectorAdapter } from '../../dsh-capabilities/host/connector-adapter.js'
+import type { ScheduleAdapter } from '../../dsh-capabilities/host/schedule-adapter.js'
 import type { ExternalComputerUseAdapter } from '../../dsh-capabilities/host/computer-use-adapter.js'
 import type { SessionModelSelectionAdapter } from '../../dsh-capabilities/host/session-model-selection-adapter.js'
 import type { SessionCompactionAdapter } from '../../dsh-capabilities/host/session-compaction-adapter.js'
@@ -124,7 +127,7 @@ import { delegationTaskTitle, extractDelegationTitle, parseDelegationInstruction
 import { DshAgentTeamAdapter, type TeamAgent } from '../../dsh-capabilities/host/agent-team-adapter.js'
 import { CodingNsTeamDispatcher } from '../cli-bridge/team-dispatch.js'
 import { createAgentTeamTool } from '../cli-bridge/team-tool.js'
-import { TeamInputTracker, isTeamInputMessage, pendingPeerInput } from './team-input.js'
+import { TeamInputTracker, isInboxDelivery, pendingPeerInput } from './team-input.js'
 import { withTeamSupport } from '../cli-bridge/team-adapters.js'
 import { isCredentialReference, type CredentialBrokerBinding } from '../../shared/contracts/credentials.js'
 import { parseCredentialCarriers, type CredentialCarrier } from '../../shared/credential-carrier.js'
@@ -161,6 +164,7 @@ export function createCliAdaptersFeature(options: {
         { capability: 'session.external-compaction-pressure', required: false, fallback: 'degrade' },
         { capability: 'session.external-performance', required: false, fallback: 'degrade' },
         { capability: 'session.external-connectors', required: false, fallback: 'degrade' },
+        { capability: 'session.external-schedule', required: false, fallback: 'degrade' },
         { capability: 'session.external-computer-use', required: false, fallback: 'degrade' },
       ],
     },
@@ -172,14 +176,22 @@ export function createCliAdaptersFeature(options: {
       context.resources.add(() => magpieSessionRouting.dispose())
       const antigravitySubscription = new AntigravitySubscriptionService()
       context.resources.add(() => antigravitySubscription.dispose())
-      // 用量查询超时统一生效；其他读取器随设置重建，AGY 保留缓存、在途查询和退避。
+      const claudeUsageCacheFile = context.services.settings !== undefined || options.stateDirectory !== undefined
+        ? join(resolveStateDirectory({ explicit: options.stateDirectory }), 'claude-usage-cache.json')
+        : undefined
+      const claudeCodeSubscription = new ClaudeCodeSubscriptionService({
+        ...(claudeUsageCacheFile === undefined ? {} : { cacheFilePath: claudeUsageCacheFile }),
+      })
+      // 用量查询超时统一生效；其他读取器随设置重建，AGY 与 Claude Code 保留缓存、在途查询和退避。
       const buildSubscriptions = (settings: CodingNsSettings | undefined): ProviderSubscriptionService => {
         const timeoutMs = normalizeSubscriptionUsageSettings(settings?.subscriptionUsage).timeoutSecs * 1000
         const quotaTimeoutMs = Math.max(25_000, timeoutMs)
         antigravitySubscription.setTimeoutMs(quotaTimeoutMs)
+        claudeCodeSubscription.setTimeoutMs(timeoutMs)
         return new ProviderSubscriptionService({
           commandCode: new CommandCodeSubscriptionService({ timeoutMs }), timeoutMs, antigravityService: antigravitySubscription,
           codex: { timeoutMs: quotaTimeoutMs },
+          claudeCodeService: claudeCodeSubscription,
           zcode: { resolveRuntime: () => resolveZCodeDesktopRuntime(zcodeInstallDirectory) },
         })
       }
@@ -204,6 +216,10 @@ export function createCliAdaptersFeature(options: {
           return pending.length === 0 ? catalog : registry.catalogForUse(pending)
         },
         readSubscription: (adapterId, readOptions) => subscriptions.read(adapterId, undefined, undefined, readOptions),
+        cacheTtlMs: () => {
+          const mins = normalizeSubscriptionUsageSettings(context.services.settings?.get()?.subscriptionUsage).refreshIntervalMins
+          return mins > 0 ? Math.max(30_000, mins * 60_000 - 15_000) : 60_000
+        },
       })
       const magpieCommandStore = options.magpieCommandStore ?? new FileMagpieCommandStore()
       let savedMagpieCommand: string | null = null
@@ -368,11 +384,16 @@ export function createCliAdaptersFeature(options: {
       const teamInputs = new TeamInputTracker()
       context.resources.add(() => teamInputs.clear())
       let teamAdapter: DshAgentTeamAdapter | undefined
+      const activeAgentRoles = () => (
+        context.services.settings?.get().modules.agentRoles === false
+          ? undefined
+          : context.services.agentRoles
+      )
       const teamDispatcher = new CodingNsTeamDispatcher({
         adapter: () => teamAdapter,
         registry,
         enabled: () => !lifetime.signal.aborted && normalizeSubagentBridgeSettings(context.services.settings?.get().subagentBridge).enabled,
-        agentRoles: context.services.agentRoles,
+        agentRoles: activeAgentRoles,
       })
       const versionSupported = context.services.dshVersion !== undefined && !createDshCapabilityRegistry(context.services.dshVersion, 'host', {}).getProfile({}).diagnostics.some(item => item.capability === 'agent-team.external-member' && item.code === 'CAPABILITY_VERSION_UNSUPPORTED')
       const teamCatalog = (catalog: readonly import('../../shared/contracts/cli-adapter.js').CodingNsCliAdapterDescriptor[]) => withTeamSupport(catalog,
@@ -507,7 +528,8 @@ export function createCliAdaptersFeature(options: {
       }
       const translationRecovery = createSessionTranslationRecovery(translation, sessionId => registry.getSession(sessionId))
       context.resources.add(() => translationRecovery.dispose())
-      const historyImport = new HistoryImportService(nativeSessions, registry)
+      const historyImport = new HistoryImportService(nativeSessions, registry, undefined,
+        join(resolveStateDirectory({ explicit: options.stateDirectory }), 'history-import'))
       registry.setHistoryHooks(historyImport)
       context.resources.add(() => historyImport.close())
       const attachPreflight = (controller: unknown) => {
@@ -560,10 +582,31 @@ export function createCliAdaptersFeature(options: {
         })
         context.resources.add(disposeNativeEvents)
       }
+      const readRouteSession = (sessionId: string): CodingNsCliSessionConfig => {
+        if (sessionId === '') return { adapterId: 'dsh' }
+        const configured = registry.getSession(sessionId)
+        if (configured.adapterId !== 'dsh' || configured.providerId !== undefined) return configured
+        // A newly opened fork may still need to inherit its parent's persisted binding.
+        if (nativeSessions !== undefined) {
+          const session = nativeSessions.get(sessionId)
+          if (session !== undefined) sessionStore.migrateLegacySessions(collectMigrationChain(nativeSessions, session))
+        }
+        return registry.getSession(sessionId)
+      }
+      const resolveDelegateParent = (sessionId: string): string => {
+        const session = readRouteSession(sessionId)
+        const liveSelection = readLiveAgentModelSelection(context.services.dshContext, sessionId)
+        const providerId = liveSelection?.providerId
+          ?? (session.adapterId === 'dsh' ? session.providerId : undefined)
+        return resolveParentAdapter(registry, session, providerId, () => readSessionModelSource(nativeSessions, sessionId), undefined, liveSelection !== undefined)
+      }
       const promptTranslation = createSessionPromptTranslation(translation, sessionId => {
         if (!sessionId || isAssistantSession(sessionId) || readNativeSessionHeader(nativeSessions, sessionId)?.origin === 'subagent') return undefined
-        const config = registry.getSession(sessionId)
-        return (config.translationEnabled ?? (config.adapterId === 'dsh' && translation?.nativeEnabled === true)) ? config.adapterId : undefined
+        // DSH 系统提示和内置上下文注入（skill-catalog / agent-instructions）不会被转发给外部 Agent，
+        // 仅在原生 DSH 会话中执行翻译，避免外部 Agent 会话额外消耗翻译调用与延迟。
+        if (resolveDelegateParent(sessionId) !== 'dsh') return undefined
+        const config = readRouteSession(sessionId)
+        return (config.translationEnabled ?? translation?.nativeEnabled === true) ? 'dsh' : undefined
       })
       context.resources.add(() => promptTranslation.dispose())
       if (context.services.dshContext !== undefined && context.services.dshVersion !== undefined) {
@@ -572,11 +615,13 @@ export function createCliAdaptersFeature(options: {
         if (adapter !== undefined) {
           context.resources.add(adapter.install((assembly, scope) => promptTranslation.translateAssembly(assembly, scope)))
           if (context.services.agentRoles !== undefined) {
-            const roles = context.services.agentRoles
             context.resources.add(adapter.install(async (assembly, scope) => {
+              const roles = activeAgentRoles()
+              if (roles === undefined) return assembly
               const session = registry.getSession(scope.sessionId)
               if (session.adapterId !== 'dsh' || !session.roleSlug || session.roleInstructionsDelivered === true) return assembly
               const role = roles.getCached(session.roleSlug) ?? await roles.get(session.roleSlug)
+              if (activeAgentRoles() === undefined) return assembly
               if (role === null || role.instructions.trim() === '') return assembly
               if (assembly.sections.some((section) => section.name === 'codingns-role')) return assembly
               const maxOrder = assembly.sections.reduce<number | undefined>(
@@ -603,25 +648,7 @@ export function createCliAdaptersFeature(options: {
       }
       const delegationLocale = () => resolveHostPushLocale(context.services.settingsProvider)
       const delegationTurnEnded = new DOMException('The delegation turn has ended.', 'AbortError')
-      const readRouteSession = (sessionId: string): CodingNsCliSessionConfig => {
-        if (sessionId === '') return { adapterId: 'dsh' }
-        const configured = registry.getSession(sessionId)
-        if (configured.adapterId !== 'dsh' || configured.providerId !== undefined) return configured
-        // A newly opened fork may still need to inherit its parent's persisted binding.
-        if (nativeSessions !== undefined) {
-          const session = nativeSessions.get(sessionId)
-          if (session !== undefined) sessionStore.migrateLegacySessions(collectMigrationChain(nativeSessions, session))
-        }
-        return registry.getSession(sessionId)
-      }
-      const resolveDelegateParent = (sessionId: string): string => {
-        const session = readRouteSession(sessionId)
-        const liveSelection = readLiveAgentModelSelection(context.services.dshContext, sessionId)
-        const providerId = liveSelection?.providerId
-          ?? (session.adapterId === 'dsh' ? session.providerId : undefined)
-        return resolveParentAdapter(registry, session, providerId, () => readSessionModelSource(nativeSessions, sessionId), undefined, liveSelection !== undefined)
-      }
-      registerDelegationAgentHooks(context.services.dshContext, registry, context.resources, publishExternalStatus, translation, translationRecovery, promptTranslation, context.services.credentialBroker, delegationLocale, lifetime.signal, readRouteSession, nativeSessions, teamInputs, context.services.agentRoles)
+      registerDelegationAgentHooks(context.services.dshContext, registry, context.resources, publishExternalStatus, translation, translationRecovery, promptTranslation, context.services.credentialBroker, delegationLocale, lifetime.signal, readRouteSession, nativeSessions, teamInputs, activeAgentRoles)
       const interactionTranslation = createInteractionTranslation(translation, sessionId => registry.getSession(sessionId))
       context.resources.add(() => interactionTranslation.dispose())
       const codexProgress = new CodexProgressService(sessionStore)
@@ -634,7 +661,12 @@ export function createCliAdaptersFeature(options: {
       context.resources.add(registry.subscribeBackgroundTasks((event) => {
         if (event.type === 'upsert') externalTerminalJobs.upsertBackgroundTask(event.task)
         else if (event.type === 'snapshot') externalTerminalJobs.reconcileBackgroundTasks(event.snapshot)
-        else externalTerminalJobs.onAdapterProcessExited(event.sessionId, event.adapterId, event.reason)
+        else if (event.type === 'process-start') externalTerminalJobs.onAdapterProcessStarted(event.sessionId, event.adapterId, event.runtimeId)
+        else externalTerminalJobs.onAdapterProcessExited(event.sessionId, event.adapterId, {
+          ...(event.reason === undefined ? {} : { reason: event.reason }),
+          ...(event.outcome === undefined ? {} : { outcome: event.outcome }),
+          ...(event.runtimeId === undefined ? {} : { runtimeId: event.runtimeId }),
+        })
       }))
       context.resources.add(() => externalTerminalJobs.clear())
       const setZcodeInstallDirectory = async (payload: unknown, signal?: AbortSignal): Promise<ZcodeInstallDirectoryResult> => {
@@ -755,7 +787,8 @@ export function createCliAdaptersFeature(options: {
             // Agent 下拉按 Agent 所在 Host 列出角色；跨 Host 会话借 cli 命名空间转发到目标 Host。
             // 只读，且不回传角色指令正文，指令仍由运行 Agent 的 Host 按 roleSlug 自行读取。
             const locale = asRecord(payload)?.locale
-            const listed = await context.services.agentRoles?.list(typeof locale === 'string' ? locale : undefined)
+            const listed = await activeAgentRoles()?.list(typeof locale === 'string' ? locale : undefined)
+            if (activeAgentRoles() === undefined) return { roles: [] }
             return { roles: (listed?.roles ?? []).map((role) => ({ ...role, instructions: '' })) }
           }
           case 'translation/models': return context.services.sessionTranslation?.catalog() ?? { models: [], default: null, errors: ['翻译模型目录不可用'] }
@@ -806,9 +839,18 @@ export function createCliAdaptersFeature(options: {
                 `Adapter "${config.adapterId}" does not support cross-host remote workspace tool bridging.`,
               )
             }
-            if (config.roleSlug && config.roleSlug !== '' && config.roleSnapshot === undefined && context.services.agentRoles !== undefined) {
-              const role = context.services.agentRoles.getCached(config.roleSlug) ?? await context.services.agentRoles.get(config.roleSlug)
-              if (role !== null) {
+            const roles = activeAgentRoles()
+            if (roles === undefined) {
+              if (config.roleSlug !== '' || config.roleSnapshot !== undefined) {
+                const { roleSlug: _ignoredSlug, roleSnapshot: _ignoredSnapshot, ...rest } = config
+                config = config.roleSlug === '' ? { ...rest, roleSlug: '' } : rest
+              }
+            } else if (config.roleSlug && config.roleSlug !== '' && config.roleSnapshot === undefined) {
+              const role = roles.getCached(config.roleSlug) ?? await roles.get(config.roleSlug)
+              if (activeAgentRoles() === undefined) {
+                const { roleSlug: _ignoredSlug, roleSnapshot: _ignoredSnapshot, ...rest } = config
+                config = rest
+              } else if (role !== null) {
                 config = { ...config, roleSnapshot: createRoleSnapshot(role) }
               }
             }
@@ -822,7 +864,9 @@ export function createCliAdaptersFeature(options: {
           case 'session/list': return registry.listSessions(readSessionListOptions(payload))
           case 'session/adapter-map':
             // 列表查询只返回持久化索引，不能触发会话加载或历史解析。
-            return sessionStore.adapterBindings()
+            return activeAgentRoles() === undefined
+              ? sessionStore.adapterBindings().map(({ roleSnapshot: _roleSnapshot, ...binding }) => binding)
+              : sessionStore.adapterBindings()
           case 'session/archive': return registry.archiveSession(readSessionId(payload))
           case 'session/steer': return translateSteerPrompt(translationRecovery, registry, readSessionId(payload), readPrompt(payload), false, signal)
           case 'session/follow-up': return translateSteerPrompt(translationRecovery, registry, readSessionId(payload), readPrompt(payload), true, signal)
@@ -914,7 +958,7 @@ export function createCliAdaptersFeature(options: {
             return dispatchDelegateSubagent(request, {
               agents: readOptionalContextService(context.services.dshContext, 'agents') as DelegateAgentRegistry | undefined,
               nativeSessions: context.services.nativeSessions,
-              agentRoles: context.services.agentRoles,
+              agentRoles: activeAgentRoles,
               resolveParentAdapter: resolveDelegateParent,
               locale: delegationLocale(),
             })
@@ -1023,17 +1067,20 @@ export function createCliAdaptersFeature(options: {
       // 转投成 DSH 原生可续子会话；关闭或模块停用时收回端口并清空驱动句柄。
       let bridgeServer: SubagentBridgeServer | undefined
       let connectors: ConnectorAdapter | undefined
+      let schedule: ScheduleAdapter | undefined
       let computerUse: ExternalComputerUseAdapter | undefined
       let bridgeSync: Promise<void> = Promise.resolve()
       let subagentBridgeDesired = false
       const syncBridgeServer = async (): Promise<void> => {
+        const agentRoleBridge = getAgentRoleBridge()
         const enabled = !lifetime.signal.aborted && (
           subagentBridgeDesired
           || getCloudComputerBridge() !== undefined
           || getPeerWorkspaceBridge() !== undefined
-          || getAgentRoleBridge() !== undefined
+          || (agentRoleBridge !== undefined && agentRoleBridge.available?.() !== false)
           || getTerminalBridge() !== undefined
           || connectors !== undefined
+          || schedule !== undefined
           || computerUse !== undefined
         )
         if (enabled === (bridgeServer !== undefined)) return
@@ -1053,7 +1100,7 @@ export function createCliAdaptersFeature(options: {
             dispatch: (request) => dispatchBridgeSubagent(request, {
               agents: agents as BridgeAgentRegistry | undefined,
               nativeSessions: context.services.nativeSessions,
-              agentRoles: context.services.agentRoles,
+              agentRoles: activeAgentRoles,
             }),
             search: (input, signal) => dispatchBridgeSearch(input, {
               web: readOptionalContextService(context.services.dshContext, 'web'),
@@ -1111,6 +1158,21 @@ export function createCliAdaptersFeature(options: {
           }, 'CodingNS connector bridge')
         })
         context.resources.add(() => scope.dispose())
+        const scheduleScope = dshContext.inject(['agents', 'tools', 'schedule'], scoped => {
+          const capability = createDshCapabilityRegistry(context.services.dshVersion!, 'host', scoped)
+            .getProfile(scoped).capabilities.get('session.external-schedule')
+          if (capability?.status !== 'ready') return
+          const adapter = capability.value as ScheduleAdapter
+          schedule = adapter
+          scheduleBridgeSync()
+          scoped.effect(() => () => {
+            if (schedule !== adapter) return
+            schedule = undefined
+            bridgeServer?.runtime.schedule?.clear()
+            scheduleBridgeSync()
+          }, 'CodingNS native Schedule bridge')
+        })
+        context.resources.add(() => scheduleScope.dispose())
         const cuaScope = dshContext.inject(['agents', 'tools', 'systemPrompt', 'attachments'], scoped => {
           const capability = createDshCapabilityRegistry(context.services.dshVersion!, 'host', scoped)
             .getProfile(scoped).capabilities.get('session.external-computer-use')
@@ -1204,6 +1266,11 @@ export function createCliAdaptersFeature(options: {
             throw Object.assign(new Error('The native Team identity is unavailable. Restore its Team profile and adapter before continuing.'), { code: 'TEAM_SERVICE_UNAVAILABLE' })
           }
           const externalTurn = readExternalTurn(messages)
+          const inboxInput = externalTurn ? [] : teamInputs.take(sessionId, messages)
+          if (adapterId !== 'dsh' && !inboxInput.length && onlyScheduleMessages(messages)) {
+            yield { type: 'finish', reason: { kind: 'stop' } }
+            return
+          }
           // Stale durable inbox controls must never become prompts for a newly
           // selected provider, or re-submit the previous human message.
           if (externalTurn && (!supportsBackgroundTurns(config.adapterId) || config.providerSessionId !== externalTurn.providerSessionId)) {
@@ -1217,7 +1284,7 @@ export function createCliAdaptersFeature(options: {
           }
           const turnInput: ReturnType<typeof extractTurnInput> = externalTurn
             ? { prompt: '', translationPrompt: '', untranslatedPrompt: '', translatePrompt: false, attachments: [], credentialCarriers: [], messages: [], priorMessages: [], stepContinuation: false }
-            : extractTurnInput(messages, context.services.dshContext, teamInputs.take(sessionId, messages))
+            : extractTurnInput(messages, context.services.dshContext, inboxInput)
 
           const credentialResolution = await resolveCredentialEnvironment(
             context.services.credentials,
@@ -1296,9 +1363,11 @@ export function createCliAdaptersFeature(options: {
             && !registry.inheritsHistoryFromMessages(config.adapterId)
             ? (formatForkHistoryPrompt(turnInput.priorMessages, userPrompt) ?? userPrompt)
             : userPrompt
-          const pendingRole = config.roleSlug && config.roleInstructionsDelivered !== true && context.services.agentRoles !== undefined
-            ? (context.services.agentRoles.getCached(config.roleSlug) ?? await context.services.agentRoles.get(config.roleSlug))
+          const roles = activeAgentRoles()
+          const fetchedRole = config.roleSlug && config.roleInstructionsDelivered !== true && roles !== undefined
+            ? (roles.getCached(config.roleSlug) ?? await roles.get(config.roleSlug))
             : null
+          const pendingRole = activeAgentRoles() !== undefined ? fetchedRole : null
           const formattedRoleInstructions = pendingRole !== null && pendingRole.instructions.trim() !== ''
             ? formatRoleInstructions(pendingRole)
             : undefined
@@ -1321,10 +1390,15 @@ export function createCliAdaptersFeature(options: {
           const crossHostPromptReminder = !externalTurn && !turnInput.stepContinuation
             ? externalPeerWorkspacePromptReminder(sessionId, config.adapterId)
             : undefined
+          // Keep Host notices intact, outside translation, slash commands and attachment parsing.
+          const scheduleChanges = !externalTurn && !turnInput.stepContinuation && effectiveUserPrompt.trim()
+            ? teamInputs.takeChanges(sessionId, messages).map(message => extractText(message.content))
+            : []
           const prompt = [
             shouldPrependRolePrompt ? formattedRoleInstructions : '',
             crossHostPromptReminder ?? '',
             formatCredentialUsageNotice(credentialResolution),
+            ...scheduleChanges,
             effectiveUserPrompt,
           ]
             .filter((part) => part.trim() !== '')
@@ -1505,11 +1579,12 @@ export function createCliAdaptersFeature(options: {
           }
           let releaseDelegation: (() => void) | undefined
           let releaseConnectors: (() => void) | undefined
+          let releaseSchedule: (() => void) | undefined
           let releaseCua: (() => void) | undefined
           try {
             if (isDelegation) checkDelegation()
             if (hasCarrier) {
-              const resolveRole = (slug: string) => context.services.agentRoles?.getCached(slug)
+              const resolveRole = (slug: string) => activeAgentRoles()?.getCached(slug)
               const catalog = await registry.catalogForUse(delegationAdapterIds(messages, resolveRole))
               checkDelegation()
               const delegation = rewriteDelegationMessages(messages, catalog, delegationLocale(), resolveRole)
@@ -1532,6 +1607,13 @@ export function createCliAdaptersFeature(options: {
                 console.warn('CodingNS connector discovery failed. Continuing without connectors.')
               }
             }
+            if (adapterId !== 'dsh' && schedule && storedConfig.origin !== 'subagent') {
+              try {
+                releaseSchedule = bridgeServer?.runtime.schedule?.bind(schedule, sessionId, adapterId, value?.tools, signal)
+              } catch {
+                console.warn('CodingNS schedule discovery failed. Continuing without schedule tools.')
+              }
+            }
             if (adapterId !== 'dsh' && computerUse) {
               try {
                 releaseCua = await bridgeServer?.runtime.cua?.bind(computerUse, sessionId, adapterId, value?.tools, signal)
@@ -1551,6 +1633,7 @@ export function createCliAdaptersFeature(options: {
           } finally {
             watcher?.dispose()
             releaseCua?.()
+            releaseSchedule?.()
             releaseConnectors?.()
             releaseDelegation?.()
           }
@@ -1638,7 +1721,7 @@ function registerDelegationAgentHooks(
   readRouteSession: (sessionId: string) => CodingNsCliSessionConfig,
   nativeSessions?: CodingNsHostServices['nativeSessions'],
   teamInputs?: TeamInputTracker,
-  agentRoles?: CodingNsHostServices['agentRoles'],
+  agentRoles?: CodingNsHostServices['agentRoles'] | (() => CodingNsHostServices['agentRoles']),
 ): void {
   if (dshContext === undefined || typeof dshContext.on !== 'function') return
   const disposers: Array<() => void> = []
@@ -1748,7 +1831,7 @@ function registerDelegationAgentHooks(
       if (hasCarrier) {
         // Use accepted content and retain any attachment or metadata added by another pre-step hook.
         const claimed = decision.messages.filter((_message, index) => positions[index]! >= 0)
-        const resolveRole = (slug: string) => agentRoles?.getCached(slug)
+        const resolveRole = (slug: string) => (typeof agentRoles === 'function' ? agentRoles() : agentRoles)?.getCached(slug)
         const catalog = await registry.catalogForUse(delegationAdapterIds(claimed, resolveRole))
         if (stale()) return { kind: 'reject' }
         if (isDelegationBridgeUnavailable(sessionId, adapterId)) return decision
@@ -1768,7 +1851,23 @@ function registerDelegationAgentHooks(
         return replacement === undefined ? [] : [replacement]
       })
       const scope = sessionPromptScope(record?.agent, signal)
-      const translated = await promptTranslation.translateMessages(accepted, scope)
+      const stepSession = readRouteSession(sessionId)
+      const stepLiveSelection = requestedProvider === undefined
+        ? readLiveAgentModelSelection(dshContext, sessionId, record?.agent)
+        : undefined
+      const stepProviderId = requestedProvider ?? stepLiveSelection?.providerId
+        ?? (stepSession.adapterId === 'dsh' ? stepSession.providerId : undefined)
+      const stepAdapterId = resolveParentAdapter(
+        registry,
+        stepSession,
+        stepProviderId,
+        () => readMessageModelSource(accepted) ?? readSessionModelSource(nativeSessions, sessionId),
+        readDshSelection(record).providerId,
+        stepLiveSelection !== undefined,
+      )
+      const translated = stepAdapterId === 'dsh'
+        ? await promptTranslation.translateMessages(accepted, scope)
+        : accepted
       if (stale()) return { kind: 'reject' }
       if (hasCarrier && isDelegationBridgeUnavailable(sessionId, adapterId)) return decision
       if (registry.getSession(sessionId).adapterId !== 'dsh') teamInputs?.accept(sessionId, translated)
@@ -2680,10 +2779,10 @@ async function translatePreStepInput(
   nativeSession?: { readonly adapterId: string; readonly translationEnabled: boolean },
 ): Promise<readonly (CodingNsCliMessage | undefined)[] | undefined> {
   if (translation === undefined || !translation.enabled || sessionId.trim() === '') return undefined
-  if (messages.some(isTeamInputMessage)) {
+  if (messages.some(isInboxDelivery)) {
     const next: Array<CodingNsCliMessage | undefined> = []
     for (const message of messages) {
-      // Team protocol text keeps its sender and machine-owned body. Human
+      // Host deliveries keep their original framing and machine-owned body. Human
       // messages accepted at the same boundary still use submission recovery.
       try {
         const translated = isHumanUserMessage(message)
@@ -3124,8 +3223,11 @@ function extractTurnInput(
   /** True when the turn was triggered by a Host-injected segmented-step continuation notice. */
   readonly stepContinuation: boolean
 } {
-  if (acceptedPeerInput.some(isTeamInputMessage)) {
+  if (acceptedPeerInput.some(isInboxDelivery)) {
     const parts = acceptedPeerInput.map(message => {
+      // A scheduled instruction is already framed by DSH. Do not interpret embedded
+      // strings as interactive credential references, slash commands or attachments.
+      if (isScheduledDelivery(message)) return { prompt: extractText(message.content), attachments: [], credentialCarriers: [] }
       const part = extractMessageInput(message.content, dshContext)
       const translated = isHumanUserMessage(message) ? readInputTranslation(message.source) : undefined
       return translated ? { ...part, prompt: translatedInputText(message, translated.translated) } : part
@@ -3219,6 +3321,7 @@ function extractTurnInput(
 function findLatestHumanMessage(messages: readonly CodingNsCliMessage[]): number {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index]
+    if (message && isScheduledDelivery(message)) return -1
     if (message !== undefined && isHumanUserMessage(message)) return index
   }
   return -1
@@ -3317,24 +3420,6 @@ function nativeTranslationContent(content: unknown, dshContext: CodingNsHostServ
     if (!isRecord(part) || part.type !== 'file') return true
     return resolveDshAttachmentPath(dshContext, 'file', isRecord(part.attachment) ? part.attachment : part) === undefined
   })
-}
-
-/** DSH 为工具分段注入的继续提示必须成为下一次 Provider 请求的 prompt。 */
-function isInjectedStepNotice(message: CodingNsCliMessage): boolean {
-  if (message.role !== 'user' || !isRecord(message.source)) return false
-  if (message.source.form !== 'notice') return false
-  // v4 continuations share DSH's model-selection source; only our own IDs
-  // identify a continuation, not an ordinary model-switch notification.
-  return message.source.kind === 'model-selection' && message.id?.startsWith('codingns-external-step-') === true
-    || message.source.kind === 'plugin' && message.source.plugin === 'codingns4dsh'
-}
-
-function isHumanUserMessage(message: CodingNsCliMessage): boolean {
-  if (message.role !== 'user') return false
-  // 旧测试和旧调用方没有 source，保留其兼容语义；有 source 时只接受真实用户消息。
-  if (message.source === undefined) return true
-  if (!isRecord(message.source)) return false
-  return message.source.kind === undefined || message.source.kind === 'user'
 }
 
 /** DSH 为当前用户消息生成的只读跨会话快照，允许进入外部 Agent 的当前 prompt。 */

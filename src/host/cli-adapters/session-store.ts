@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
-import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { isNativeApprovalMode } from '../../shared/native-approval-modes.js'
 import { extractDelegationTitle } from '../../shared/delegation-instruction.js'
@@ -22,6 +21,7 @@ import { isCredentialReference, type CredentialReference } from '../../shared/co
 import { isValidRoleSlug, parseSessionRoleSnapshot, sameRoleSnapshot, type SessionRoleSnapshot } from '../../shared/contracts/agent-role.js'
 import { inspectLegacySessionAdapter, type LegacySessionAdapterEvidence } from './legacy-session-adapter.js'
 import { readLegacyImportedSessionRecords } from './legacy-session-settings.js'
+import { resolveStateDirectory } from '../state-directory.js'
 
 const DEFAULT_PERSIST_DEBOUNCE_MS = 200
 const MAX_SESSION_TITLE_CHARS = 240
@@ -46,8 +46,7 @@ export interface CodingNsCliSessionStoreOptions {
 }
 
 export function resolveCliSessionsFilePath(stateDirectory?: string): string {
-  const configured = stateDirectory?.trim() || process.env.CODINGNS4DSH_STATE_DIR?.trim()
-  const baseDirectory = configured && configured !== '' ? configured : join(homedir(), '.config', 'codingns4dsh')
+  const baseDirectory = resolveStateDirectory({ explicit: stateDirectory })
   return join(baseDirectory, CLI_SESSIONS_FILENAME)
 }
 
@@ -69,15 +68,25 @@ export function createFileCliSessionPersistence(filePath: string): CodingNsCliSe
 
 /** 兜底从独立索引文件中删除指定会话记录（用于 cli-adapters 未挂载时的删除清理）。 */
 export async function removeCliSessionRecordFromFile(filePath: string, sessionId: string): Promise<boolean> {
+  return (await removeCliSessionRecordsFromFile(filePath, new Set([sessionId]))) > 0
+}
+
+/** Batch-remove multiple session records from `cli-sessions.json` in a single atomic rewrite. */
+export async function removeCliSessionRecordsFromFile(
+  filePath: string,
+  sessionIds: ReadonlySet<string>,
+): Promise<number> {
+  if (sessionIds.size === 0) return 0
   try {
     const raw = await readFile(filePath, 'utf8')
     const records = parsePersistedSessionRecords(JSON.parse(raw) as unknown)
-    const remaining = records.filter((record) => record.dshSessionId !== sessionId)
-    if (remaining.length === records.length) return false
+    const remaining = records.filter((record) => !sessionIds.has(record.dshSessionId))
+    const removedCount = records.length - remaining.length
+    if (removedCount === 0) return 0
     await writeCliSessionsAtomically(filePath, remaining)
-    return true
+    return removedCount
   } catch {
-    return false
+    return 0
   }
 }
 

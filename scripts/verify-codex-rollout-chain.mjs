@@ -111,12 +111,12 @@ if (!useLive) {
   await copyFile(join(dshOriginal, 'storages/workspace.json'), join(dshHome, 'storages/workspace.json'))
   await mkdir(profile)
   execFileSync('/bin/cp', ['-cR', process.env.CODINGNS_VERIFY_MODULES || join(desktop, 'node_modules'), join(profile, 'node_modules')])
-  const plugin = join(profile, 'node_modules/@jingyi0605/codingns4dsh')
-  await rm(plugin, { recursive: true })
+  const plugin = join(profile, 'node_modules/@jingyi0605/dsh-more-agents')
+  await rm(plugin, { recursive: true, force: true })
   await mkdir(plugin)
   execFileSync('/usr/bin/tar', ['-xzf', artifact, '--strip-components', '1', '-C', plugin])
   await writeFile(join(profile, 'package.json'), JSON.stringify({name:'chain-clone',private:true,dsh:{profile:{
-    bundles:['@deepseek-ai/dsh-base','@deepseek-ai/dsh-web-app','@jingyi0605/codingns4dsh',...(interrupted?['@deepseek-ai/dsh-experimental-auto-review']:[])]}}}))
+    bundles:['@deepseek-ai/dsh-base','@deepseek-ai/dsh-web-app','@jingyi0605/dsh-more-agents',...(interrupted?['@deepseek-ai/dsh-experimental-auto-review']:[])]}}}))
   await Promise.all(['cordis.yml','cordis.patch.yml'].map(file=>writeFile(join(profile,file),'[]\n')))
 }
 db.close()
@@ -130,7 +130,7 @@ for (let offset = 0; offset < snapshot.size;) {
   offset = page.offset
 }
 })
-const version = JSON.parse(await readFile(join(profile,'node_modules/@jingyi0605/codingns4dsh/package.json'))).version
+const version = JSON.parse(await readFile(join(profile,'node_modules/@jingyi0605/dsh-more-agents/package.json'))).version
 assert.equal(version, JSON.parse(await readFile(new URL('../package.json',import.meta.url))).version)
 console.log('Migration profile:', useLive ? 'actual desktop' : 'isolated copy', root)
 const app = process.env.CODINGNS_VERIFY_APP || '/Applications/DeepSeek Harness.app/Contents', resources = join(app, 'Resources')

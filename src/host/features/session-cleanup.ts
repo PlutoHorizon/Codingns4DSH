@@ -1,11 +1,10 @@
-import { homedir } from 'node:os'
-import { join } from 'node:path'
 import { isCodingNsOwnerPeer } from '../../dsh-capabilities/host/connection-peer-adapter.js'
 import { readService } from '../../dsh-capabilities/host/session-deletion-adapter.js'
 import type { FeatureModule } from '../../shared/contracts/feature.js'
 import {
   SessionCleanupError,
   type SessionCleanupCancelJobRequest,
+  type SessionCleanupEvictMemoryRequest,
   type SessionCleanupListRequest,
   type SessionCleanupPreviewTrashRequest,
   type SessionCleanupPurgeRequest,
@@ -20,6 +19,7 @@ import { SessionCleanupService } from '../session-cleanup/service.js'
 import type { ExternalCleanupEnv } from '../session-cleanup/external/types.js'
 import { deriveCallerKey } from './session-deletion.js'
 import type { CodingNsHostServices } from './types.js'
+import { resolveStateDirectory } from '../state-directory.js'
 
 export interface SessionCleanupFeatureOptions {
   readonly stateDirectory?: string
@@ -43,8 +43,7 @@ export function createSessionCleanupFeature(
     async start(context) {
       const host = context.services.dshContext
       const connection = readService(host, 'connection')
-      const stateDirectory = options.stateDirectory
-        ?? (process.env.CODINGNS4DSH_STATE_DIR?.trim() || join(homedir(), '.config', 'codingns4dsh'))
+      const stateDirectory = resolveStateDirectory({ explicit: options.stateDirectory })
       const sharedArchiveTimestamps = options.stateDirectory === undefined && options.now === undefined
         ? context.services.archiveTimestamps
         : undefined
@@ -148,6 +147,8 @@ export function createSessionCleanupFeature(
           }
           case 'clearFinishedJobs':
             return service.jobs.clearFinishedJobs(callerKey)
+          case 'evictMemory':
+            return service.evictMemory(callerKey, fields(payload) as unknown as SessionCleanupEvictMemoryRequest, signal)
           default:
             throw new SessionCleanupError('SESSION_CLEANUP_UNKNOWN_ACTION', `Unknown sessionCleanup action: ${action}`)
         }

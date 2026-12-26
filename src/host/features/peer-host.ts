@@ -43,10 +43,13 @@ import { WorkspaceAnchorStore } from '../modules/peer-host/workspace-anchor-stor
 import { CrossHostAgentRuntime } from '../modules/peer-host/cross-host-agent-runtime.js'
 import { PeerWorkspaceToolExecutor } from '../modules/peer-host/peer-workspace-tool-executor.js'
 import { CrossHostCoordinator } from '../modules/peer-host/cross-host-coordinator.js'
+import { readWorkspaceEntityPath } from '../workspace-root.js'
 import { installCrossHostNativeTools } from '../modules/peer-host/cross-host-native-tools.js'
 import { setPeerWorkspaceBridge } from '../cli-bridge/peer-workspace-bridge-holder.js'
 import { nativeStreamOwnerPeer } from '../../dsh-capabilities/host/connection-peer-adapter.js'
 import type { CrossHostRelayMode, CrossHostWorkspacePlatform, PeerWorkspaceToolResult } from '../../shared/contracts/cross-host-agent.js'
+import { readTrimmedEnv, resolveStateDirectory } from '../state-directory.js'
+import { PEER_HOST_ACCEPTED_PLUGIN_IDS, PEER_HOST_LEGACY_PLUGIN_ID, PEER_HOST_PLUGIN_PACKAGE_NAME } from '../../shared/contracts/peer-host.js'
 
 export interface PeerHostFeatureOptions {
   readonly stateDirectory?: string
@@ -78,14 +81,15 @@ export function createPeerHostFeature(options: PeerHostFeatureOptions = {}): Fea
       // Relay 也继续在连接器内部按显式 transport 注入情况降级。
     },
     async start(context) {
-      const stateDirectory = options.stateDirectory ?? process.env.CODINGNS4DSH_STATE_DIR?.trim() ?? join(homedir(), '.config', 'codingns4dsh')
-      const ownerUserId = options.ownerUserId ?? process.env.CODINGNS4DSH_OWNER_ID?.trim() ?? 'local-host'
+      const stateDirectory = resolveStateDirectory({ explicit: options.stateDirectory })
+      const ownerUserId = options.ownerUserId ?? readTrimmedEnv('CODINGNS4DSH_OWNER_ID') ?? 'local-host'
       const encryptionKey = options.encryptionKey ?? await loadPeerHostKey(join(stateDirectory, 'peer-host-key.bin'))
       const credentials = new EncryptedFilePeerHostCredentialStore(join(stateDirectory, 'peer-host-credentials.enc'), encryptionKey)
       const store = new PeerHostStore(ownerUserId, new FilePeerHostRecordStore(join(stateDirectory, 'peer-host-records.json')), credentials)
       const handshake = new PeerHostHandshakeService(store, credentials, {
         productId: 'CodingNS',
-        pluginId: '@jingyi0605/codingns4dsh',
+        pluginId: PEER_HOST_LEGACY_PLUGIN_ID,
+        acceptedPluginIds: PEER_HOST_ACCEPTED_PLUGIN_IDS,
         pluginVersion: CODINGNS_VERSION,
         apiCompatibility: 'peer-host-v1',
         isDshVersionSupported: isDshVersionCompatible,
@@ -360,7 +364,9 @@ export function createPeerHostFeature(options: PeerHostFeatureOptions = {}): Fea
       if (context.services.registerPeerHostHandshakeRoute !== undefined) {
         const unregisterHandshake = context.services.registerPeerHostHandshakeRoute(async () => Response.json({
           productId: 'CodingNS',
-          pluginId: '@jingyi0605/codingns4dsh',
+          // 已发布的旧版主机用严格相等校验 pluginId，所以这里必须继续上报旧 ID。
+          pluginId: PEER_HOST_LEGACY_PLUGIN_ID,
+          packageName: PEER_HOST_PLUGIN_PACKAGE_NAME,
           pluginVersion: CODINGNS_VERSION,
           dshVersion: context.services.dshVersion ?? DSH_VERSION,
           hostname: hostname().trim() || null,
@@ -976,7 +982,7 @@ export function ensureLocalWorkspaceSummaries(
     if (!isRecordValue(item)) return []
     const workspaceId = textValue(item.id) ?? textValue(item.workspaceId) ?? textValue(item.key)
     if (workspaceId === undefined || known.has(workspaceId)) return []
-    const path = textValue(item.path) ?? textValue(item.cwd) ?? workspaceId
+    const path = readWorkspaceEntityPath(item, registry) ?? workspaceId
     return [{
       key: `${local.hostId}:${workspaceId}`,
       hostId: local.hostId,

@@ -1,24 +1,24 @@
 {
   "name": "codingns4dsh-profile",
-  "version": "0.3.0-rc.5-history.26",
+  "version": "0.4.0-beta.1-history.27",
   "license": "GPL-3.0-or-later",
   "private": true,
   "type": "module",
   "engines": {
-    "dsh": ">=0.2.2-alpha.2"
+    "dsh": ">=0.3.0-rc.1"
   },
   "scripts": {
     "preinstall": "node scripts/check-dsh-install.mjs"
   },
   "dependencies": {
-    "@jingyi0605/codingns4dsh": "0.3.0-rc.5-history.26",
+    "@jingyi0605/dsh-more-agents": "0.4.0-beta.1-history.27",
     "dsh-multi-model-provider": "0.1.0-rc.11"
   },
   "dsh": {
     "profile": {
       "bundles": [
         "dsh-multi-model-provider",
-        "@jingyi0605/codingns4dsh"
+        "@jingyi0605/dsh-more-agents"
       ]
     }
   }

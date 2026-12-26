@@ -1,4 +1,4 @@
-import { DEFAULT_WORKSPACE_SESSION_ENHANCEMENT_SETTINGS, normalizeSubscriptionUsageSettings } from '../../shared/contracts/config.js'
+import { DEFAULT_WORKSPACE_SESSION_ENHANCEMENT_SETTINGS, normalizeMobileAccessSettings, normalizeSubscriptionUsageSettings } from '../../shared/contracts/config.js'
 import { parseVirtualSessionId } from '../../shared/contracts/peer-host.js'
 import { debugWarn } from '../../shared/debug.js'
 import { callCodingNsRpcResult } from '../rpc-call.js'
@@ -7,10 +7,16 @@ import {
   fetchSessionAdapters,
   removeSessionAdapter,
   replaceSessionAdapters,
+  sessionRoleSnapshot,
 } from '../session-adapter-cache.js'
 import { startSessionDeletionUi, type SessionDeletionControllerHandle } from '../session-deletion.js'
 import { createSessionAdapterRecheck } from '../session-adapter-recheck.js'
-import { readNativeWorkspaceListStore, readNativeWorkspaceSnapshot } from '../native-workspace-store.js'
+import {
+  readNativeWorkspaceListStore,
+  readNativeWorkspaceSnapshot,
+  type NativeWorkspaceRecord,
+  type NativeWorkspaceSnapshot,
+} from '../native-workspace-store.js'
 import { requestPeerHostAggregateRefresh } from '../peer-host-aggregate-refresh.js'
 import { startWorkspaceSessionLogoDom, type WorkspaceSessionLogoDomController } from '../workspace-session-logo-dom.js'
 import { startWorkspaceSessionArchiveDom, type WorkspaceSessionArchiveDomController } from '../workspace-session-archive-dom.js'
@@ -25,6 +31,7 @@ import { registerSkillCommand } from '../skill-command.js'
 import { startSkillReferenceDom, type SkillReferenceDomController } from '../skill-reference-dom.js'
 import { startDesktopRefreshButton, type DesktopRefreshButtonController } from '../desktop-refresh-button.js'
 import { startWorkspaceSessionCleanupDom, type WorkspaceSessionCleanupDomController } from '../workspace-session-cleanup-dom.js'
+import { startWorkspaceSidebarUnifiedScrollDom, type WorkspaceSidebarUnifiedScrollDomController } from '../workspace-sidebar-unified-scroll-dom.js'
 
 /** descriptor 的 label/description 只是词典缺失时的兜底，取内置中文词典。 */
 const fallbackT = resolveCodingNsTranslator()
@@ -62,6 +69,7 @@ export const workspaceSessionEnhancementFeature: CodingNsClientFeatureModule = {
     let visibilityDom: WorkspaceSessionVisibilityDomController | undefined
     let rightbarDom: WorkspaceSessionRightbarDomController | undefined
     let disposeAdapterRefresh: (() => void) | undefined
+    let triggerAdapterRefresh: (() => void) | undefined
     let disposeVisibilityRefresh: (() => void) | undefined
     let disposeSubscription: (() => void) | undefined
     let disposeQuickPhrases: (() => void) | undefined
@@ -70,7 +78,10 @@ export const workspaceSessionEnhancementFeature: CodingNsClientFeatureModule = {
     let sessionDeletionHandle: SessionDeletionControllerHandle | undefined
     let desktopRefreshButton: DesktopRefreshButtonController | undefined
     let sessionCleanupDom: WorkspaceSessionCleanupDomController | undefined
+    let unifiedSidebarScrollDom: WorkspaceSidebarUnifiedScrollDomController | undefined
     let lastSubscriptionUsageSignature: string | null = null
+    let lastAgentRolesEnabled: boolean | undefined
+    let lastMobileViewportMaxPx: number | undefined
 
     const disableLogo = (): void => {
       generation += 1
@@ -78,6 +89,7 @@ export const workspaceSessionEnhancementFeature: CodingNsClientFeatureModule = {
       logoDom = undefined
       disposeAdapterRefresh?.()
       disposeAdapterRefresh = undefined
+      triggerAdapterRefresh = undefined
       clearSessionAdapters()
     }
     const enableArchive = (): void => {
@@ -114,8 +126,20 @@ export const workspaceSessionEnhancementFeature: CodingNsClientFeatureModule = {
             }])
           },
         })
-        disposeVisibilityRefresh = readNativeWorkspaceListStore(context.services.uiContext)
-          ?.subscribe(() => visibilityDom?.refresh())
+        const visibilityStore = readNativeWorkspaceListStore(context.services.uiContext)
+        let lastVisibilityRawSnapshot = visibilityStore?.getSnapshot()
+        let lastVisibilityKey = workspaceVisibilitySnapshotKey(
+          readNativeWorkspaceSnapshot(context.services.uiContext),
+        )
+        disposeVisibilityRefresh = visibilityStore?.subscribe(() => {
+          const raw = visibilityStore.getSnapshot()
+          if (raw === lastVisibilityRawSnapshot) return
+          lastVisibilityRawSnapshot = raw
+          const nextKey = workspaceVisibilitySnapshotKey(readNativeWorkspaceSnapshot(context.services.uiContext))
+          if (nextKey === lastVisibilityKey) return
+          lastVisibilityKey = nextKey
+          visibilityDom?.refresh()
+        })
         return
       }
       visibilityDom.setHiddenWorkspaceIds(hiddenWorkspaceIds)
@@ -213,6 +237,20 @@ export const workspaceSessionEnhancementFeature: CodingNsClientFeatureModule = {
       sessionCleanupDom?.dispose()
       sessionCleanupDom = undefined
     }
+    const readMobileViewportMaxPx = (): number => (
+      normalizeMobileAccessSettings(context.services.settings.getSnapshot().value?.mobileAccess).mobileViewportMaxPx
+    )
+    const enableUnifiedSidebarScroll = (): void => {
+      if (unifiedSidebarScrollDom === undefined) {
+        unifiedSidebarScrollDom = startWorkspaceSidebarUnifiedScrollDom({
+          mobileViewportMaxPx: readMobileViewportMaxPx,
+        })
+      }
+    }
+    const disableUnifiedSidebarScroll = (): void => {
+      unifiedSidebarScrollDom?.dispose()
+      unifiedSidebarScrollDom = undefined
+    }
     const disposeAll = (): void => {
       disableLogo()
       archiveDom?.dispose()
@@ -225,6 +263,7 @@ export const workspaceSessionEnhancementFeature: CodingNsClientFeatureModule = {
       disableSessionDeletion()
       disableDesktopRefreshButton()
       disableSessionCleanupToolbar()
+      disableUnifiedSidebarScroll()
     }
     const enableLogo = (): void => {
       if (logoDom !== undefined) return
@@ -243,6 +282,11 @@ export const workspaceSessionEnhancementFeature: CodingNsClientFeatureModule = {
       })
       logoDom = startWorkspaceSessionLogoDom({
         locale: context.services.locale,
+        roleSnapshotForSession: (sessionId) => (
+          context.services.settings.getSnapshot().value?.modules?.agentRoles === false
+            ? undefined
+            : sessionRoleSnapshot(sessionId)
+        ),
         onUnconfirmedSession: (sessionId) => recheck.note(sessionId),
       })
       let refreshing = false
@@ -263,20 +307,25 @@ export const workspaceSessionEnhancementFeature: CodingNsClientFeatureModule = {
           if (dirty && generation === currentGeneration) { dirty = false; refreshAdapters() }
         })
       }
+      triggerAdapterRefresh = refreshAdapters
       refreshAdapters()
       // 工作区成员变化、切换会话和页面恢复时重读轻量索引，移除两秒定时扫描。
       const store = readNativeWorkspaceListStore(context.services.uiContext)
-      let membership = ''
+      let lastRawSnapshot = store?.getSnapshot()
+      let lastMembership = readNativeWorkspaceSnapshot(context.services.uiContext)?.items
       const removeStore = store?.subscribe(() => {
-        const snapshot = readNativeWorkspaceSnapshot(context.services.uiContext)
-        const next = JSON.stringify(snapshot?.items.map((item) => [item.workspaceId, item.sessionIds]))
-        if (next === membership) return
-        membership = next ?? ''
+        const raw = store.getSnapshot()
+        if (raw === lastRawSnapshot) return
+        lastRawSnapshot = raw
+        const nextItems = readNativeWorkspaceSnapshot(context.services.uiContext)?.items
+        if (sameWorkspaceMembership(lastMembership, nextItems)) return
+        lastMembership = nextItems
         refreshAdapters()
       })
       globalThis.addEventListener?.('popstate', refreshAdapters)
       globalThis.addEventListener?.('focus', refreshAdapters)
       disposeAdapterRefresh = () => {
+        triggerAdapterRefresh = undefined
         recheck.dispose()
         removeStore?.()
         globalThis.removeEventListener?.('popstate', refreshAdapters)
@@ -326,6 +375,18 @@ export const workspaceSessionEnhancementFeature: CodingNsClientFeatureModule = {
         ?? DEFAULT_WORKSPACE_SESSION_ENHANCEMENT_SETTINGS.showDesktopRefreshButton
       if (showDesktopRefreshButton) enableDesktopRefreshButton()
       else disableDesktopRefreshButton()
+      const unifySidebarScroll = workspaceSettings?.unifySidebarScroll
+        ?? DEFAULT_WORKSPACE_SESSION_ENHANCEMENT_SETTINGS.unifySidebarScroll
+      const mobileViewportMaxPx = readMobileViewportMaxPx()
+      if (unifySidebarScroll) {
+        enableUnifiedSidebarScroll()
+        if (lastMobileViewportMaxPx !== undefined && lastMobileViewportMaxPx !== mobileViewportMaxPx) {
+          unifiedSidebarScrollDom?.refresh()
+        }
+      } else {
+        disableUnifiedSidebarScroll()
+      }
+      lastMobileViewportMaxPx = mobileViewportMaxPx
       enableSessionCleanupToolbar()
       // 用量查询间隔变更后立即重挂 slot，让新间隔马上生效，而不是等下一次开关切换。
       const subscriptionUsageSignature = JSON.stringify(context.services.settings.getSnapshot().value?.subscriptionUsage ?? null)
@@ -336,6 +397,16 @@ export const workspaceSessionEnhancementFeature: CodingNsClientFeatureModule = {
         if (disposeSubscription !== undefined) {
           disableSubscription()
           if (showSubscriptionUsage) enableSubscription()
+        }
+      }
+      const agentRolesEnabled = context.services.settings.getSnapshot().value?.modules?.agentRoles !== false
+      if (lastAgentRolesEnabled === undefined) {
+        lastAgentRolesEnabled = agentRolesEnabled
+      } else if (agentRolesEnabled !== lastAgentRolesEnabled) {
+        lastAgentRolesEnabled = agentRolesEnabled
+        if (logoDom !== undefined) {
+          logoDom.refresh()
+          if (agentRolesEnabled) triggerAdapterRefresh?.()
         }
       }
     }
@@ -367,4 +438,30 @@ async function fetchArchiveTimestamps(
     })
     return {}
   }
+}
+
+/** 仅提取工作区可见性关心的字段，忽略会话运行态/活跃时间等无关变动。 */
+function workspaceVisibilitySnapshotKey(snapshot: NativeWorkspaceSnapshot | undefined): string {
+  if (snapshot === undefined) return ''
+  return snapshot.items
+    .map((item) => `${item.workspaceId}\u0000${item.title}\u0000${item.workspacePath ?? ''}\u0000${item.path ?? ''}`)
+    .join('\n')
+}
+
+/** 比较工作区与会话成员列表是否一致，避免每次 Store 通知都 JSON.stringify 整棵结构。 */
+function sameWorkspaceMembership(
+  previous: readonly NativeWorkspaceRecord[] | undefined,
+  next: readonly NativeWorkspaceRecord[] | undefined,
+): boolean {
+  if (previous === next) return true
+  if (previous === undefined || next === undefined || previous.length !== next.length) return false
+  for (let i = 0; i < previous.length; i += 1) {
+    const a = previous[i]!
+    const b = next[i]!
+    if (a.workspaceId !== b.workspaceId || a.sessionIds.length !== b.sessionIds.length) return false
+    for (let j = 0; j < a.sessionIds.length; j += 1) {
+      if (a.sessionIds[j] !== b.sessionIds[j]) return false
+    }
+  }
+  return true
 }

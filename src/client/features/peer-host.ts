@@ -468,7 +468,7 @@ export function createPeerHostPageTransport(
     const result = asRecord(await request('/codingns', endpoint, payload, signal))
     if (result?.ok === true) return result.value
     const error = asRecord(result?.error)
-    const failure = new Error(typeof error?.message === 'string' ? error.message : `CodingNS RPC 失败: ${endpoint}`)
+    const failure = new Error(typeof error?.message === 'string' ? error.message : `DSH More Agents RPC 失败: ${endpoint}`)
     // 保留稳定错误码，让 DSH 的 Remote 失败装上原始 code 而不是退化成 carrierFailure。
     if (typeof error?.code === 'string') (failure as Error & { code?: string }).code = error.code
     throw failure
@@ -1110,7 +1110,7 @@ export function createPeerHostPageTransport(
               if (prompted !== undefined) markCrossHostSessionEngaged(prompted.uiSessionId)
             }
             const rawCreated = decodeNativeResponseBytes(await codingNsCall('peerHost/native', { method, payload: body, scope }, signal))
-            const directoryCrossHost = (method === 'session/page' || method === 'session/projections')
+            const directoryCrossHost = (method === 'session/events' || method === 'session/page' || method === 'session/projections')
               ? findCrossHostBindingInPayload(body, lookupCrossHostBinding)
               : undefined
             const created = directoryCrossHost === undefined
@@ -1175,7 +1175,7 @@ export function createPeerHostPageTransport(
         if (prompted !== undefined) markCrossHostSessionEngaged(prompted.uiSessionId)
       }
       const rawResult = await request(channel, method, body, signal)
-      const localDirectoryCrossHost = channel === '/api' && (method === 'session/page' || method === 'session/projections')
+      const localDirectoryCrossHost = channel === '/api' && (method === 'session/events' || method === 'session/page' || method === 'session/projections')
         ? findCrossHostBindingInPayload(body, lookupCrossHostBinding)
         : undefined
       const result = localDirectoryCrossHost === undefined
@@ -1326,7 +1326,7 @@ export function createPeerHostPageTransport(
       if (plane === 'agent' && method !== 'session/create') {
         const crossHost = findCrossHostBindingInPayload(value, lookupCrossHostBinding)
         if (crossHost !== undefined) {
-          if (method === 'session/follow' || method === 'session/page' || method === 'session/projections') return true
+          if (method === 'session/follow' || method === 'session/events' || method === 'session/page' || method === 'session/projections') return true
           return crossHost.agentHostId !== 'local'
         }
       }

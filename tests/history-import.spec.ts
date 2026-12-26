@@ -71,11 +71,11 @@ test('durable import deduplicates, syncs increments, rejects rewrites and binds 
  }finally{service?.close();await rm(f.root,{recursive:true,force:true})}
 })
 
-for (const version of ['0.3.0-rc.1','0.3.0-rc.2','0.3.0-rc.3','0.3.0-rc.4']) test('maintenance reconciles cached turns on '+version,async()=>{
+for (const version of ['0.3.0-rc.1','0.3.0-rc.2','0.3.0-rc.3','0.3.0-rc.4','0.3.0-rc.5']) test('maintenance reconciles cached turns on '+version,async()=>{
  const {maintainNativeHistory}=await import('../data/build/dist/host/cli-adapters/history-maintenance.js')
  const session=createSession('maintenance-test' as never)
  const agent={session,phase:{kind:'idle',lastTurn:0},async runMaintenance<T>(job:(signal:AbortSignal)=>Promise<T>){const reserved={kind:'maintenance',lastTurn:this.phase.lastTurn};this.phase=reserved;try{return await job(new AbortController().signal)}finally{this.phase={kind:'idle',lastTurn:reserved.lastTurn}}}}
- for (const unsupported of [undefined,'0.2.2-rc.4','0.3.0-rc.5']) await assert.rejects(maintainNativeHistory(agent,unsupported,async()=>assert.fail()),/禁止写入/)
+ for (const unsupported of [undefined,'0.2.2-rc.4','0.3.0-rc.6']) await assert.rejects(maintainNativeHistory(agent,unsupported,async()=>assert.fail()),/禁止写入/)
  await assert.rejects(maintainNativeHistory(agent,version,async()=>{appendHistoryPage(session as never,'k','codex',[{id:'old',role:'user',text:'old',timestamp:''}]);throw new Error('flush')}),/flush/)
  assert.equal(agent.phase.lastTurn,1)
  await maintainNativeHistory(agent,version,async()=>{appendHistoryPage(session as never,'k','codex',[{id:'new',role:'assistant',text:'new',timestamp:''}])})

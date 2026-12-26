@@ -1,10 +1,16 @@
 import { stat } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import {
+  hasMemoryResidencyReason,
+  isMemoryResidencyOnlyReasons,
+  readLiveSessionEvictionAdapter,
+} from '../../dsh-capabilities/host/live-session-eviction-adapter.js'
+import {
   readPersistenceLocationAdapter,
   readRestartReplayAdapter,
   readService,
   readWorkspaceCleanupAdapter,
+  readWorkspaceEntityMainDirectory,
   type DshSessionHeaderLike,
   type DshSessionPersistenceSnapshotLike,
 } from '../../dsh-capabilities/host/session-deletion-adapter.js'
@@ -118,9 +124,10 @@ export async function buildSessionCleanupCatalog(
   const workspacesRaw = workspaceRegistry?.list() ?? []
   const workspaceBySessionId = new Map<string, { readonly id: string; readonly title: string; readonly path: string }>()
   for (const ws of workspacesRaw) {
+    const wsPath = readWorkspaceEntityMainDirectory(workspaceRegistry, ws)
     for (const sid of ws.sessionIds) {
       if (!workspaceBySessionId.has(sid)) {
-        workspaceBySessionId.set(sid, { id: ws.id, title: ws.title, path: ws.path })
+        workspaceBySessionId.set(sid, { id: ws.id, title: ws.title, path: wsPath })
       }
     }
   }
@@ -139,16 +146,25 @@ export async function buildSessionCleanupCatalog(
     list?(): readonly { readonly id?: string; readonly status?: string; readonly session?: { readonly id?: string } }[]
   } | undefined
   const liveJobs = readService(dshContext, 'jobs') as { list?(sessionId?: string): readonly { readonly status?: string }[] } | undefined
+  const evictionAdapter = readLiveSessionEvictionAdapter(dshContext)
   const restartSupported = readRestartReplayAdapter(dshContext) !== undefined && (admissionGuard?.isInstalled ?? false)
 
   const allRootItems: SessionCleanupItem[] = []
   const workspaceCounts = new Map<string, number>()
   const adapterCounts = new Map<string, number>()
+  let processedRoots = 0
 
   for (const snap of byId.values()) {
     signal?.throwIfAborted()
     const sessionId = snap.header.id
     if (childSessionIds.has(sessionId)) continue
+    processedRoots += 1
+    if ((processedRoots & 15) === 0) {
+      await new Promise<void>((resolve) => {
+        setImmediate(resolve)
+      })
+      signal?.throwIfAborted()
+    }
 
     const descendants = childrenByRoot.get(sessionId) ?? []
     const cliRecord = cliBySessionId.get(sessionId)
@@ -160,7 +176,7 @@ export async function buildSessionCleanupCatalog(
     const workspaceId = ws?.id ?? null
     const workspaceTitle = ws?.title ?? null
 
-    const title = readFastSessionTitle(dshContext, sessionId, snap.header, cliRecord) ?? sessionId
+    const title = readFastSessionTitle(dshContext, sessionId, snap.header, cliRecord, liveSessions) ?? sessionId
     const createdAt = typeof snap.header.createdAt === 'number' && Number.isFinite(snap.header.createdAt)
       ? snap.header.createdAt
       : 0
@@ -180,15 +196,24 @@ export async function buildSessionCleanupCatalog(
       ? { support: 'none' as const, reason: undefined }
       : externalRegistry.supportFor(adapterId)
 
+    const descendantIds = descendants.map((d) => d.header.id)
     const activeReasons = collectFastActiveReasons({
       sessionId,
-      descendantIds: descendants.map((d) => d.header.id),
+      descendantIds,
       liveSessions,
       liveAgents,
       liveJobs,
       admissionGuard,
     })
     const active = activeReasons.length > 0
+    const memoryResident = hasMemoryResidencyReason(activeReasons)
+    const memoryResidentOnly = isMemoryResidencyOnlyReasons(activeReasons)
+    const canEvictMemory = memoryResidentOnly
+      && evictionAdapter !== undefined
+      && [sessionId, ...descendantIds].every(
+        (id) => (liveSessions?.get?.(id) === undefined && liveAgents?.get?.(id) === undefined)
+          || evictionAdapter.canEvict(id),
+      )
 
     allRootItems.push({
       sessionId,
@@ -211,6 +236,9 @@ export async function buildSessionCleanupCatalog(
       externalBytes: null,
       active,
       activeReasons,
+      memoryResident,
+      memoryResidentOnly,
+      canEvictMemory,
       canQueueRestartDeletion: active && restartSupported && !hasNonJsonl,
     })
 
@@ -231,7 +259,7 @@ export async function buildSessionCleanupCatalog(
   const workspaceOptions: SessionCleanupWorkspaceOption[] = workspacesRaw.map((ws) => ({
     id: ws.id,
     title: ws.title,
-    path: ws.path,
+    path: readWorkspaceEntityMainDirectory(workspaceRegistry, ws),
     sessionCount: workspaceCounts.get(ws.id) ?? 0,
   }))
   const adapterOptions: SessionCleanupAdapterOption[] = [...adapterCounts.entries()]
@@ -303,20 +331,53 @@ function resolveRootAncestorId(
   return rootId
 }
 
+function extractTitleText(value: unknown): string | null {
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    return trimmed !== '' ? trimmed : null
+  }
+  if (typeof value === 'object' && value !== null && typeof (value as { title?: unknown }).title === 'string') {
+    const trimmed = (value as { title: string }).title.trim()
+    return trimmed !== '' ? trimmed : null
+  }
+  return null
+}
+
 function readFastSessionTitle(
   dshContext: unknown,
   sessionId: string,
   header: DshSessionHeaderLike,
   cliRecord: CodingNsCliSessionRecord | undefined,
+  liveSessions?: { get?(id: string): unknown },
 ): string | null {
+  const sessionTitle = readService(dshContext, 'sessionTitle') as { get?(sessionOrId: unknown): unknown } | undefined
+  if (typeof sessionTitle?.get === 'function') {
+    const sessions = liveSessions ?? (readService(dshContext, 'sessions') as { get?(id: string): unknown } | undefined)
+    const liveSession = sessions?.get?.(sessionId)
+    if (liveSession !== undefined) {
+      try {
+        const liveTitle = extractTitleText(sessionTitle.get(liveSession))
+        if (liveTitle !== null) return liveTitle
+      } catch { /* ignore */ }
+    }
+  }
   const sessionProjections = readService(dshContext, 'sessionProjections') as {
-    getProjectionsFromCache?(header: DshSessionHeaderLike, keys?: readonly string[]): { readonly values?: Record<string, unknown> } | undefined
+    getProjectionsFromCache?(
+      header: DshSessionHeaderLike,
+      keys?: readonly string[],
+      options?: { readonly acceptLowerFormatVersion?: boolean },
+    ): { readonly values?: Record<string, unknown> } | undefined
   } | undefined
   if (typeof sessionProjections?.getProjectionsFromCache === 'function') {
     try {
       const cached = sessionProjections.getProjectionsFromCache(header, ['title'])
-      const title = cached?.values?.title
-      if (typeof title === 'string' && title.trim() !== '') return title.trim()
+      const title = extractTitleText(cached?.values?.title)
+      if (title !== null) return title
+    } catch { /* ignore */ }
+    try {
+      const legacy = sessionProjections.getProjectionsFromCache(header, ['title'], { acceptLowerFormatVersion: true })
+      const title = extractTitleText(legacy?.values?.title)
+      if (title !== null) return title
     } catch { /* ignore */ }
   }
   const projectionCache = readService(dshContext, 'sessionProjectionCache') as {
@@ -325,19 +386,14 @@ function readFastSessionTitle(
   if (typeof projectionCache?.cachedSnapshot === 'function') {
     try {
       const cached = projectionCache.cachedSnapshot(header, ['title'])
-      const title = cached?.values?.title
-      if (typeof title === 'string' && title.trim() !== '') return title.trim()
+      const title = extractTitleText(cached?.values?.title)
+      if (title !== null) return title
     } catch { /* ignore */ }
   }
-  const sessionTitle = readService(dshContext, 'sessionTitle') as { get?(id: string): unknown } | undefined
   if (typeof sessionTitle?.get === 'function') {
     try {
-      const value = sessionTitle.get(sessionId)
-      if (typeof value === 'string' && value.trim() !== '') return value.trim()
-      if (typeof value === 'object' && value !== null && typeof (value as { title?: unknown }).title === 'string') {
-        const title = (value as { title: string }).title.trim()
-        if (title !== '') return title
-      }
+      const fallbackTitle = extractTitleText(sessionTitle.get(sessionId))
+      if (fallbackTitle !== null) return fallbackTitle
     } catch { /* ignore */ }
   }
   if (cliRecord?.title && cliRecord.title.trim() !== '') return cliRecord.title.trim()

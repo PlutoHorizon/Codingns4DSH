@@ -14,16 +14,16 @@ const hostVersion = execFileSync('/usr/bin/plutil', ['-extract','CFBundleShortVe
 const profile=join(dir,'profile'),original=join(dir,'original-project')
 await mkdir(join(profile,'node_modules/@jingyi0605'),{recursive:true});await mkdir(original)
 const artifact = process.env.CODINGNS_HISTORY_PACKAGE
-const pluginPath = join(profile,'node_modules/@jingyi0605/codingns4dsh')
+const pluginPath = join(profile,'node_modules/@jingyi0605/dsh-more-agents')
 if (artifact) {
  // Exercise packaged runtime resolution against a copy of the installed dependencies.
  await rm(join(profile,'node_modules'),{recursive:true})
  execFileSync('cp',['-cR',process.env.CODINGNS_VERIFY_MODULES || join(process.env.HOME,'.dsh/profiles/desktop/node_modules'),join(profile,'node_modules')])
- await rm(pluginPath,{recursive:true})
+ await rm(pluginPath,{recursive:true,force:true})
  await mkdir(pluginPath)
  execFileSync('tar',['-xzf',artifact,'--strip-components','1','-C',pluginPath])
 } else await symlink(repo,pluginPath,'dir')
-await writeFile(join(profile,'package.json'),JSON.stringify({name:'history-auto-isolated',private:true,dsh:{profile:{bundles:['@deepseek-ai/dsh-base','@deepseek-ai/dsh-web-app','@jingyi0605/codingns4dsh']}},dependencies:{'@jingyi0605/codingns4dsh':'file:'+repo}}))
+await writeFile(join(profile,'package.json'),JSON.stringify({name:'history-auto-isolated',private:true,dsh:{profile:{bundles:['@deepseek-ai/dsh-base','@deepseek-ai/dsh-web-app','@jingyi0605/dsh-more-agents']}},dependencies:{'@jingyi0605/dsh-more-agents':'file:'+repo}}))
 await writeFile(join(profile,'cordis.yml'),'[]\n');await writeFile(join(profile,'cordis.patch.yml'),'[]\n')
 const snapshot=process.argv[2]
 const fixtures=[]

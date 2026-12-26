@@ -221,7 +221,7 @@ test('客户端桥接器在 DSH <=0.2.3-alpha.3（无 directory.browser.web Fact
   stop()
 })
 
-test('客户端桥接器在 DSH >=0.2.3-alpha.4 检测到 directory.browser.web 后挂载统一 Factory 与三个插槽', () => {
+test('客户端桥接器在 DSH >=0.2.3-alpha.4 检测到 directory.browser.web 后挂载统一 Factory 与四个插槽', () => {
   const { slots, factories, slotRegistrations } = makeSlotsFixture()
   const stop = installDirectoryPickerBrowseBridge(slots)
   assert.equal(factories.has('directory.browser'), false)
@@ -232,6 +232,7 @@ test('客户端桥接器在 DSH >=0.2.3-alpha.4 检测到 directory.browser.web 
   assert.deepEqual([...slotRegistrations.keys()].sort(), [
     'conversation.hero.workspace.directoryFlow',
     'sidebar.workspaces.directoryFlow',
+    'workspace.dialogs.directoryFlow',
     'workspace.picker.directoryFlow',
   ])
 
@@ -278,24 +279,24 @@ function publicSlotsFixture() {
   return { slots: { register, registerFactory, inject }, ...state }
 }
 
-test('rc.1 仅公开注册接口时三个入口均转发到内嵌目录选择器，卸载后可重挂', () => {
+test('rc.1 仅公开注册接口时四个入口均转发到内嵌目录选择器，卸载后可重挂', () => {
   const { slots, factories, slotRegistrations } = publicSlotsFixture()
   const stop = installDirectoryPickerBrowseBridge(slots, '0.3.0-rc.1')
   slots.registerFactory({ name: 'directory.browser.web', scope: 'root' }, props => props.onPicked)
   const onPicked = () => undefined
   const renderFactorySlot = (name: string, props: Record<string, unknown>): unknown =>
     factories.get(name)!({ ...props, renderFactorySlot })
-  assert.equal(slotRegistrations.size, 3)
+  assert.equal(slotRegistrations.size, 4)
   for (const entry of slotRegistrations.values()) assert.equal(entry({ open: true, renderFactorySlot, onPicked }), onPicked)
   const duplicate = installDirectoryPickerBrowseBridge(slots)
   duplicate()
-  assert.equal(slotRegistrations.size, 3)
+  assert.equal(slotRegistrations.size, 4)
   stop()
   stop()
   assert.equal(slotRegistrations.size, 0)
   assert.deepEqual([...factories.keys()], ['directory.browser.web'])
   const again = installDirectoryPickerBrowseBridge(slots)
-  assert.equal(slotRegistrations.size, 3)
+  assert.equal(slotRegistrations.size, 4)
   again()
 })
 
@@ -349,6 +350,6 @@ test('真实 SlotRegistry 形状下，官方浏览面已就绪时桥接器立即
   slots.registerFactory({ name: 'directory.browser.web', scope: 'root' }, () => 'web')
   const stop = installDirectoryPickerBrowseBridge(slots)
   assert.equal(factories.has('directory.browser'), true)
-  assert.equal(slotRegistrations.size, 3)
+  assert.equal(slotRegistrations.size, 4)
   stop()
 })

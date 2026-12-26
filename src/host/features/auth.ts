@@ -1,5 +1,4 @@
 import type { FeatureModule } from '../../shared/contracts/feature.js'
-import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { HostBindRequest, LoginByEmailRequest } from '../../shared/contracts/auth.js'
 import { CodingNsAuthSession } from '../auth-session.js'
@@ -14,6 +13,7 @@ import { createDshRpcGatewayFeature } from '../dsh-gateway-feature.js'
 import { createLocalDshWebRuntimeProvider, createRemoteWebRuntimeFeature } from '../remote-web-runtime.js'
 import { DSH_VERSION } from '../../shared/contracts/version.js'
 import { FileLanAccessDshLoginStore, verifyLoginProtectionSession } from '../lan-access-dsh.js'
+import { resolveStateDirectory } from '../state-directory.js'
 
 /** 未登录时的稳定快照；Client 首次读取 `auth/snapshot` 会拿到它。 */
 const LOGGED_OUT_SNAPSHOT = {
@@ -44,7 +44,7 @@ export function createAuthFeature(): FeatureModule<CodingNsHostServices> {
       runtime: 'host',
     },
     start(context) {
-      const stateDirectory = process.env.CODINGNS4DSH_STATE_DIR?.trim() || join(homedir(), '.config', 'codingns4dsh')
+      const stateDirectory = resolveStateDirectory()
       const credentials = new FileCodingNsCredentialStore(join(stateDirectory, 'codingns-credentials.json'))
       const dshCredentials = new FileDshDeviceCredentialStore(join(stateDirectory, 'device-credential.json'))
       const dtlsIdentity = new FileHostDtlsIdentityStore(join(stateDirectory, 'dtls-identity.json'))
@@ -70,7 +70,7 @@ export function createAuthFeature(): FeatureModule<CodingNsHostServices> {
       }
 
       const requireSession = (): CodingNsAuthSession => {
-        if (!session) throw new CodingNsRpcError('CODINGNS_RPC_UNAUTHENTICATED', 'Codingns4DSH 尚未登录')
+        if (!session) throw new CodingNsRpcError('CODINGNS_RPC_UNAUTHENTICATED', 'DSH More Agents 尚未登录')
         return session
       }
 
@@ -169,7 +169,7 @@ export function createAuthFeature(): FeatureModule<CodingNsHostServices> {
           if (!dshRuntime) throw new CodingNsRpcError('DSH_DEVICE_OFFLINE', 'DSH Host 尚未上线')
           const input = isRecord(payload) && typeof payload.dshDeviceId === 'string' ? payload.dshDeviceId.trim() : ''
           if (!input || input !== dshRuntime.credential.deviceId) throw new CodingNsRpcError('DSH_DEVICE_NOT_FOUND', '请求的 DSH 设备不是当前 Host')
-          if (!target.getAccessToken()) throw new CodingNsRpcError('CODINGNS_RPC_UNAUTHENTICATED', 'Codingns4DSH 尚未登录')
+          if (!target.getAccessToken()) throw new CodingNsRpcError('CODINGNS_RPC_UNAUTHENTICATED', 'DSH More Agents 尚未登录')
           // 信令已断开时发出的票据找不到本机，客户端只会干等到超时。先跳过退避立刻
           // 重连一次，仍失败就明确告诉客户端稍后重试。
           const current = dshRuntime

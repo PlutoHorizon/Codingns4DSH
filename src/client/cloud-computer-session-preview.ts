@@ -139,7 +139,7 @@ export function startCloudComputerSessionPreview(
   let pollInFlight = false
   let fetchSequence = 0
   const recoveredBindings = new Map<string, { readonly computerId: string; readonly desktopSessionId: string }>()
-  const lastDiscoveryAttempt = new Map<string, { readonly at: number; readonly textLength: number }>()
+  const lastDiscoveryAttempt = new Map<string, number>()
 
   let cardEl: HTMLElement | null = null
   let styleEl: HTMLElement | null = null
@@ -687,10 +687,11 @@ export function startCloudComputerSessionPreview(
     }
   }
 
-  const syncMount = (): void => {
-    if (disposed || syncingDom) return
+  const syncMount = (forceDiscovery = false): boolean => {
+    if (disposed || syncingDom) return false
     syncingDom = true
     observer?.disconnect()
+    let polled = false
     try {
       const nextSessionId = detectActiveDshSessionId(dom)
       if (nextSessionId !== activeSessionId) {
@@ -701,17 +702,18 @@ export function startCloudComputerSessionPreview(
           unmountCard()
         }
         if (nextSessionId !== undefined) {
-          void pollBinding(nextSessionId)
+          polled = true
+          void pollBinding(nextSessionId, forceDiscovery)
         }
         if (manualFloatBinding === null) {
-          return
+          return polled
         }
       }
 
       const binding = getDisplayBinding()
       if (binding === null) {
         unmountCard()
-        return
+        return polled
       }
 
       const mobile = isCloudComputerMobileViewport(dom)
@@ -760,7 +762,7 @@ export function startCloudComputerSessionPreview(
         const body = dom.body ?? dom.documentElement
         if (body === null || body === undefined) {
           unmountCard()
-          return
+          return polled
         }
         currentSurface = 'floating'
         applyCardSurfaceStyle(card, 'floating', mobile, floatingPos)
@@ -795,12 +797,14 @@ export function startCloudComputerSessionPreview(
       }
       updateCardMetadata()
       syncFrameStream()
+      return polled
     } finally {
       syncingDom = false
       observeDom()
     }
   }
 
+  let clampOnResize = false
   const scheduleSync = (): void => {
     if (disposed || syncingDom || scheduledSync) return
     scheduledSync = true
@@ -808,6 +812,10 @@ export function startCloudComputerSessionPreview(
       scheduledSync = false
       rafId = undefined
       syncTimeoutId = undefined
+      if (clampOnResize) {
+        clampOnResize = false
+        clampFloatingPosition()
+      }
       syncMount()
     }
     const requestFrame = dom.defaultView?.requestAnimationFrame
@@ -863,6 +871,7 @@ export function startCloudComputerSessionPreview(
 
   const discoverFallbackBinding = async (
     sessionId: string,
+    force = false,
   ): Promise<CloudComputerSessionBindingSnapshot | null> => {
     if (typeof api.list !== 'function' || typeof api.listSessions !== 'function') return null
     const existingRecovered = recoveredBindings.get(sessionId)
@@ -870,17 +879,13 @@ export function startCloudComputerSessionPreview(
       return refreshRecoveredBinding(sessionId, existingRecovered)
     }
 
-    const transcriptText = readActiveConversationTranscriptText(dom, sessionId)
     const now = Date.now()
-    const prev = lastDiscoveryAttempt.get(sessionId)
-    if (
-      prev !== undefined &&
-      prev.textLength === transcriptText.length &&
-      now - prev.at < FALLBACK_DISCOVERY_COOLDOWN_MS
-    ) {
+    const prevAt = lastDiscoveryAttempt.get(sessionId)
+    if (!force && prevAt !== undefined && now - prevAt < FALLBACK_DISCOVERY_COOLDOWN_MS) {
       return null
     }
-    lastDiscoveryAttempt.set(sessionId, { at: now, textLength: transcriptText.length })
+    const transcriptText = readActiveConversationTranscriptText(dom, sessionId)
+    lastDiscoveryAttempt.set(sessionId, now)
 
     const computers = await api.list(lifetime.signal).catch(() => null)
     if (computers === null || computers.length === 0) return null
@@ -949,7 +954,7 @@ export function startCloudComputerSessionPreview(
     return null
   }
 
-  const pollBinding = async (expectedSessionId?: string): Promise<void> => {
+  const pollBinding = async (expectedSessionId?: string, forceDiscovery = false): Promise<void> => {
     if (disposed || isDocumentHidden(dom)) return
     const sessionId = expectedSessionId ?? detectActiveDshSessionId(dom)
     if (sessionId === undefined) {
@@ -959,7 +964,7 @@ export function startCloudComputerSessionPreview(
       }
       return
     }
-    if (pollInFlight && expectedSessionId === undefined) return
+    if (pollInFlight && expectedSessionId === undefined && !forceDiscovery) return
     pollInFlight = true
     const seq = ++fetchSequence
     try {
@@ -972,7 +977,7 @@ export function startCloudComputerSessionPreview(
       if (next !== null) {
         recoveredBindings.delete(sessionId)
       } else {
-        next = await discoverFallbackBinding(sessionId)
+        next = await discoverFallbackBinding(sessionId, forceDiscovery)
       }
       if (disposed || seq !== fetchSequence || activeSessionId !== sessionId) return
       const targetChanged =
@@ -1049,8 +1054,7 @@ export function startCloudComputerSessionPreview(
     syncFrameStream(true)
   }
 
-  const onWindowResize = (): void => {
-    if (disposed) return
+  const clampFloatingPosition = (): void => {
     if (floatingPos !== null && cardEl !== null) {
       const win = dom.defaultView
       const viewW = win?.innerWidth || dom.documentElement?.clientWidth || 390
@@ -1063,6 +1067,13 @@ export function startCloudComputerSessionPreview(
         top: Math.round(Math.min(Math.max(8, viewH - cardH - 8), Math.max(8, floatingPos.top))),
       }
     }
+  }
+  let mobileViewport = isCloudComputerMobileViewport(dom)
+  const onWindowResize = (): void => {
+    const nextMobile = isCloudComputerMobileViewport(dom)
+    if (nextMobile === mobileViewport && (currentSurface !== 'floating' || floatingPos === null)) return
+    mobileViewport = nextMobile
+    clampOnResize = true
     scheduleSync()
   }
 
@@ -1113,8 +1124,9 @@ export function startCloudComputerSessionPreview(
   return {
     refresh() {
       if (disposed) return
-      syncMount()
-      void pollBinding()
+      if (!syncMount(true)) {
+        void pollBinding(undefined, true)
+      }
     },
     dispose() {
       if (disposed) return
@@ -1149,6 +1161,7 @@ export function startCloudComputerSessionPreview(
 
 export const environmentAttributes = ['data-conversation-session', 'data-sidebar-right-session', 'data-session-panel', 'data-session-panel-section', 'data-codingns-cc-env-anchor', 'hidden']
 const environmentRoots = '[data-conversation-session], [data-sidebar-right-session], [data-session-panel], [data-session-panel-section="environment"], [data-codingns-cc-env-anchor]'
+const nonEnvironmentContent = '[data-git-management-panel], [data-document-preview], [data-files-state="tree"], .xterm, pre, code'
 export const workspaceTree = '[data-sidebar-list-area], [role="tree"], [role="treeitem"]'
 
 export function mutationElement(node: Node): Element | null {
@@ -1172,9 +1185,10 @@ export function affectsEnvironment(record: MutationRecord, target: Element, dom:
   for (const node of record.removedNodes ?? []) {
     if (touchesEnvironment(node)) return true
   }
+  const scanLegacy = checkLegacy && anchor === null && target.closest?.(nonEnvironmentContent) == null
   for (const node of record.addedNodes ?? []) {
     if (touchesEnvironment(node)) return true
-    if (!checkLegacy || anchor !== null) continue
+    if (!scanLegacy) continue
     const element = node.nodeType === 3 ? target : node as Element
     if (!element.tagName || element.matches?.(workspaceTree) || element.classList?.contains('codingns-env-quota-popover')) continue
     if (target === dom.body && element.tagName === 'SPAN' && typeof element.className === 'string' && /portal/i.test(element.className)) continue
@@ -1183,7 +1197,7 @@ export function affectsEnvironment(record: MutationRecord, target: Element, dom:
   }
   // 旧版卡片的标题和内容可能分两次提交。
   const first = target.firstElementChild
-  return checkLegacy && anchor === null && target !== dom.body && first != null
+  return scanLegacy && target !== dom.body && first != null
     && !first.children?.length && hasEnvironmentHeading(first)
 }
 
@@ -1388,7 +1402,7 @@ function* environmentHeadings(root: Element, skip: Element | null): Generator<El
   const stack = [root]
   while (stack.length > 0) {
     const el = stack.pop()!
-    if (el === skip || IGNORED_TEXT_TAGS.has(el.tagName.toUpperCase()) || el.getAttribute('role') === 'tooltip' || isPluginOverlayRoot(el)
+    if (el === skip || el.matches?.(nonEnvironmentContent) || IGNORED_TEXT_TAGS.has(el.tagName.toUpperCase()) || el.getAttribute('role') === 'tooltip' || isPluginOverlayRoot(el)
       || el.getAttribute('data-sidebar-list-area') !== null || el.getAttribute('role') === 'tree') continue
     const children = el.children ?? []
     if (children.length === 0 && ENV_HEADING_PATTERN.test(el.textContent?.trim() ?? '')) yield el

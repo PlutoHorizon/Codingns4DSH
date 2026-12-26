@@ -1,3 +1,4 @@
+import { createLayoutFrame } from './layout-frame.js'
 import { registerZcodeWorkflowApprovalPresentation } from './zcode-workflow-approval-card.js'
 import { canChangeNativeApproval, nativeApprovalCatalog, nativeApprovalHintKey, nativeApprovalModeForValue, nativeApprovalCurrentValue } from './native-approval-selector.js'
 import { registerAgentPermissionPresentation } from '../dsh-capabilities/client/agent-permission-presentation-adapter.js'
@@ -23,15 +24,16 @@ import {
 } from './service-tier.js'
 import { DshButton, DshInput, DshModal, DshRiskConfirmation, rankModelByName, resolveControlIcon, resolveCloseFillIcon, resolveDataIcon } from '../dsh-capabilities/client/primitives-adapter.js'
 import { composerSlotSelector } from '../dsh-capabilities/client/composer-slot-selectors.js'
-import { providerIconUrl } from './provider-icons.js'
-import { publishSessionSelection, sessionRoleSnapshot } from './session-adapter-cache.js'
+import { providerIconUrl, providerVisual } from './provider-icons.js'
+import { publishSessionSelection, sessionAdapterId, sessionRoleSnapshot, subscribeSessionAdapters } from './session-adapter-cache.js'
 import {
   getModelCatalogCache,
   invalidateModelCatalogCache,
   loadModelCatalog,
   shouldRevalidateModelCatalog,
 } from './model-catalog-cache.js'
-import { createRoleSnapshot, isBuiltinRoleAvatar, roleAvatarUrl, type AgentRole, type RoleAvatar } from '../shared/contracts/agent-role.js'
+import { createRoleSnapshot, isBuiltinRoleAvatar, roleAvatarUrl, sameRoleSnapshot, type AgentRole, type RoleAvatar } from '../shared/contracts/agent-role.js'
+import { fromCliProviderId } from '../shared/cli-provider-route.js'
 import { useAgentRoles } from './roles/store.js'
 import { agentHostIdForSession, getHostCatalog, prefetchHostCatalog, rememberHostAgents, useHostCatalog } from './agent-host-catalog.js'
 import {
@@ -44,7 +46,7 @@ import { dshPopupSurfaceStyle, dshThemeColor } from './theme.js'
 import type { SlotRegistry } from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-slots'
 import { useCodingNsTranslator, type CodingNsLocale } from './locale.js'
-import { loadCliSessionConfig, rememberCliSessionConfig, trackCliSessionConfigUpdate } from './cli-session-config-cache.js'
+import { loadCliSessionConfig, rememberCliSessionConfig, subscribeCliSessionConfig, trackCliSessionConfigUpdate } from './cli-session-config-cache.js'
 import { uiFontSize } from './font-scale.js'
 import { DSH_NATIVE_SESSION_ADAPTER_ID, supportsSessionTranslation } from '../shared/contracts/session-translation.js'
 import { supportsCrossHostAdapter } from '../shared/contracts/cross-host-agent.js'
@@ -231,6 +233,114 @@ const MAX_SELECTION_CACHE = 256
 /** 记录每个会话最新的写入，旧响应不能覆盖用户较新的选择。 */
 const selectionUpdates = new Map<string, { readonly revision: number; readonly promise: Promise<CodingNsCliSessionConfig> }>()
 const selectionRevisions = new Map<string, number>()
+/** 跟踪正在执行的 session/get 与瞬态失败重试，避免多个 Slot 重复轮询。 */
+const SESSION_LOAD_RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000] as const
+const selectionLoads = new Map<string, { readonly rpc: CodingNsRpcClient; readonly force: boolean; readonly promise: Promise<void> }>()
+const selectionRetryTimers = new Map<string, ReturnType<typeof setTimeout>>()
+const selectionReconciledHints = new Map<string, string>()
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null
+}
+
+function normalizeExternalAdapterHint(adapterId: string | undefined): string | undefined {
+  const trimmed = adapterId?.trim()
+  return trimmed === undefined || trimmed === '' || trimmed === DSH_NATIVE_SESSION_ADAPTER_ID ? undefined : trimmed
+}
+
+/**
+ * 从 DSH 会话快照的 `modelSelection` 中识别插件虚拟 Provider（`codingns-cli-*`）。
+ *
+ * 优先检查 `pending`/`next`/`current` 与顶层字段；如果它们明确指向原生 Provider，
+ * 则不再回退读取陈旧的 `lastUsed`，避免切回 DSH 原生会话后被旧外部记录误导。
+ */
+export function externalAdapterFromModelSelection(modelSelection: unknown): string | undefined {
+  if (typeof modelSelection === 'string') return normalizeExternalAdapterHint(fromCliProviderId(modelSelection.trim()))
+  const root = asRecord(modelSelection)
+  if (root === null) return undefined
+  const candidates = [
+    asRecord(root.pending),
+    asRecord(root.next),
+    asRecord(root.current),
+    root,
+    asRecord(root.lastUsed),
+  ]
+  for (const candidate of candidates) {
+    if (candidate === null) continue
+    const provider = typeof candidate.provider === 'string' && candidate.provider.trim() !== ''
+      ? candidate.provider.trim()
+      : typeof candidate.providerId === 'string' && candidate.providerId.trim() !== ''
+        ? candidate.providerId.trim()
+        : undefined
+    if (provider !== undefined) return normalizeExternalAdapterHint(fromCliProviderId(provider))
+  }
+  return undefined
+}
+
+function clearSessionRetryTimer(sessionId: string): void {
+  const timer = selectionRetryTimers.get(sessionId)
+  if (timer === undefined) return
+  clearTimeout(timer)
+  selectionRetryTimers.delete(sessionId)
+}
+
+function readSelectionState(sessionId: string | undefined, hintedAdapterId?: string): SelectionState {
+  if (sessionId === undefined || sessionId.trim() === '') return DEFAULT_SELECTION
+  const confirmed = selections.get(sessionId)
+  if (confirmed !== undefined) return confirmed
+  const externalHint = normalizeExternalAdapterHint(hintedAdapterId) ?? normalizeExternalAdapterHint(sessionAdapterId(sessionId))
+  return externalHint === undefined ? DEFAULT_SELECTION : { adapterId: externalHint }
+}
+
+function ensureSessionConfigLoaded(
+  rpc: CodingNsRpcClient,
+  sessionId: string,
+  options: { readonly force?: boolean; readonly attempt?: number } = {},
+): void {
+  const force = options.force === true
+  const attempt = options.attempt ?? 0
+  const existing = selectionLoads.get(sessionId)
+  if (existing !== undefined && existing.rpc === rpc && (!force || existing.force)) return
+  clearSessionRetryTimer(sessionId)
+  const startRevision = selectionRevisions.get(sessionId) ?? 0
+  let entry: { readonly rpc: CodingNsRpcClient; readonly force: boolean; readonly promise: Promise<void> }
+  const promise = loadCliSessionConfig(rpc, sessionId, force ? { force: true } : {})
+    .then((value) => {
+      if (selectionUpdates.has(sessionId) || (selectionRevisions.get(sessionId) ?? 0) !== startRevision) return
+      publishSelection(sessionId, value, { authoritative: force })
+    })
+    .catch(() => {
+      if (!selectionListeners.has(sessionId) || selectionUpdates.has(sessionId)) return
+      if ((selectionRevisions.get(sessionId) ?? 0) !== startRevision) return
+      const delay = SESSION_LOAD_RETRY_DELAYS_MS[attempt]
+      if (delay === undefined) return
+      clearSessionRetryTimer(sessionId)
+      const timer = setTimeout(() => {
+        if (selectionRetryTimers.get(sessionId) === timer) selectionRetryTimers.delete(sessionId)
+        if (!selectionListeners.has(sessionId) || selectionUpdates.has(sessionId)) return
+        ensureSessionConfigLoaded(rpc, sessionId, { force: true, attempt: attempt + 1 })
+      }, delay)
+      selectionRetryTimers.set(sessionId, timer)
+    })
+    .finally(() => {
+      if (selectionLoads.get(sessionId) === entry) selectionLoads.delete(sessionId)
+    })
+  entry = { rpc, force, promise }
+  selectionLoads.set(sessionId, entry)
+}
+
+function reconcileExternalAdapterHint(rpc: CodingNsRpcClient, sessionId: string, hint: string | undefined): void {
+  const externalHint = normalizeExternalAdapterHint(hint)
+  if (externalHint === undefined || selectionUpdates.has(sessionId)) return
+  const confirmed = selections.get(sessionId)
+  if (confirmed === undefined || confirmed.adapterId === externalHint) return
+  const key = `${selectionRevisions.get(sessionId) ?? 0}:${confirmed.adapterId}:${externalHint}`
+  if (selectionReconciledHints.get(sessionId) === key) return
+  selectionReconciledHints.set(sessionId, key)
+  ensureSessionConfigLoaded(rpc, sessionId, { force: true })
+}
 
 /** 等待会话 Agent 选择写入 Host，避免切换后立即打开命令菜单仍读到旧 Agent。 */
 export async function waitForCliSessionSelection(sessionId: string): Promise<void> {
@@ -263,35 +373,46 @@ export function useCliSessionTranslationState(sessionId: string | undefined, rpc
 }
 
 /** 在 Agent 和模型两个 Slot 之间共享当前会话选择。 */
-function useSelection(sessionId: string | undefined, rpc: CodingNsRpcClient): [SelectionState, (next: SelectionState) => Promise<boolean>] {
-  const [selection, setSelection] = useState<SelectionState>(() => sessionId ? selections.get(sessionId) ?? DEFAULT_SELECTION : DEFAULT_SELECTION)
+function useSelection(
+  sessionId: string | undefined,
+  rpc: CodingNsRpcClient,
+  modelSelectionAdapterId?: string,
+): [SelectionState, (next: SelectionState) => Promise<boolean>] {
+  const cachedAdapterId = useSyncExternalStore(
+    subscribeSessionAdapters,
+    () => (sessionId ? normalizeExternalAdapterHint(sessionAdapterId(sessionId)) : undefined),
+    () => undefined,
+  )
+  const hintedAdapterId = normalizeExternalAdapterHint(modelSelectionAdapterId) ?? cachedAdapterId
+  const hintedAdapterRef = useRef(hintedAdapterId)
+  hintedAdapterRef.current = hintedAdapterId
+  const [selection, setSelection] = useState<SelectionState>(() => readSelectionState(sessionId, hintedAdapterId))
 
   useEffect(() => {
-    if (sessionId === undefined || sessionId.trim() === '') return
-    let active = true
-    const initialSelection = selections.get(sessionId)
-    // A host-side import can change bindings while this route is cached. Refresh
-    // once when its first Slot mounts; sibling Slots share that pending read.
-    const loaded = loadCliSessionConfig(rpc, sessionId, { force: !selectionListeners.get(sessionId)?.size })
-    void loaded
-      .then((value) => {
-        if (!active) return
-        // 用户可能已在 session/get 返回前切换 Agent；旧响应不能覆盖本地最新选择。
-        if (selections.get(sessionId) !== initialSelection || selectionUpdates.has(sessionId)) return
-        publishSelection(sessionId, value)
-      })
-      .catch(() => undefined)
+    if (sessionId === undefined || sessionId.trim() === '') {
+      setSelection(DEFAULT_SELECTION)
+      return
+    }
     const listeners = selectionListeners.get(sessionId) ?? new Set<() => void>()
     selectionListeners.set(sessionId, listeners)
-    const listener = (): void => setSelection(selections.get(sessionId) ?? DEFAULT_SELECTION)
+    const listener = (): void => setSelection(readSelectionState(sessionId, hintedAdapterRef.current))
     listeners.add(listener)
+    const unsubscribeConfig = subscribeCliSessionConfig(rpc, sessionId, (value) => {
+      if (selectionUpdates.has(sessionId)) return
+      publishSelection(sessionId, value)
+    })
     // 同一 Slot 可切换会话；缓存命中时 session/get 不再发布，需先同步当前会话。
     listener()
+    const currentHint = hintedAdapterRef.current
+    const forceInitialLoad = currentHint !== undefined && selections.get(sessionId)?.adapterId !== currentHint
+    ensureSessionConfigLoaded(rpc, sessionId, { force: forceInitialLoad })
     return () => {
-      active = false
+      unsubscribeConfig()
       listeners.delete(listener)
       if (listeners.size === 0) {
         selectionListeners.delete(sessionId)
+        clearSessionRetryTimer(sessionId)
+        selectionReconciledHints.delete(sessionId)
         // DSH 的 Slot 会因发送/切换会话短暂卸载；删除这里的状态会让下一次挂载
         // 重新走 session/get，旧响应还可能覆盖用户刚刚选中的模型。
         selectionLastUsed.set(sessionId, Date.now())
@@ -305,6 +426,15 @@ function useSelection(sessionId: string | undefined, rpc: CodingNsRpcClient): [S
       }
     }
   }, [rpc, sessionId])
+
+  useEffect(() => {
+    if (sessionId === undefined || sessionId.trim() === '') return
+    if (!selections.has(sessionId)) {
+      const next = readSelectionState(sessionId, hintedAdapterId)
+      setSelection((previous) => sameSelectionState(previous, next) ? previous : next)
+    }
+    reconcileExternalAdapterHint(rpc, sessionId, hintedAdapterId)
+  }, [rpc, sessionId, hintedAdapterId, selection.adapterId])
 
   const update = (next: SelectionState): Promise<boolean> => {
     if (sessionId === undefined || sessionId.trim() === '') return Promise.resolve(false)
@@ -322,11 +452,11 @@ function updateSessionSelection(rpc: CodingNsRpcClient, sessionId: string, next:
   const settled = promise
     .then((normalized) => {
       rememberCliSessionConfig(rpc, sessionId, normalized)
-      if (selectionUpdates.get(sessionId)?.revision === revision) publishSelection(sessionId, normalized)
+      if (selectionUpdates.get(sessionId)?.revision === revision) publishSelection(sessionId, normalized, { authoritative: true })
       return true
     })
     .catch(() => {
-      if (selectionUpdates.get(sessionId)?.revision === revision) publishSelection(sessionId, previous)
+      if (selectionUpdates.get(sessionId)?.revision === revision) publishSelection(sessionId, previous, { authoritative: true })
       return false
     })
     .finally(() => {
@@ -334,7 +464,7 @@ function updateSessionSelection(rpc: CodingNsRpcClient, sessionId: string, next:
     })
   selectionUpdates.set(sessionId, { revision, promise })
   trackCliSessionConfigUpdate(rpc, sessionId, promise)
-  publishSelection(sessionId, next)
+  publishSelection(sessionId, next, { authoritative: true })
   return settled
 }
 
@@ -378,7 +508,42 @@ export function finishHostSwitch(hostId: string, sessionId: string | undefined):
   return false
 }
 
-export function publishSelection(sessionId: string, next: SelectionState): void {
+function sameCredentialRefs(
+  left: SelectionState['credentialRefs'],
+  right: SelectionState['credentialRefs'],
+): boolean {
+  if (left === right) return true
+  if (left === undefined || right === undefined || left.length !== right.length) return false
+  for (let index = 0; index < left.length; index++) {
+    const a = left[index]!
+    const b = right[index]!
+    if (a.credentialId !== b.credentialId || a.bindings.length !== b.bindings.length) return false
+    for (let bindingIndex = 0; bindingIndex < a.bindings.length; bindingIndex++) {
+      if (a.bindings[bindingIndex]!.field !== b.bindings[bindingIndex]!.field
+        || a.bindings[bindingIndex]!.env !== b.bindings[bindingIndex]!.env) return false
+    }
+  }
+  return true
+}
+
+function sameSelectionState(left: SelectionState | undefined, right: SelectionState): boolean {
+  if (left === undefined) return false
+  return left.adapterId === right.adapterId
+    && left.providerId === right.providerId
+    && left.modelId === right.modelId
+    && left.effortId === right.effortId
+    && left.serviceTierId === right.serviceTierId
+    && left.nativeApprovalMode === right.nativeApprovalMode
+    && left.translationEnabled === right.translationEnabled
+    && left.zcodeReplyLanguage === right.zcodeReplyLanguage
+    && left.roleSlug === right.roleSlug
+    && sameRoleSnapshot(left.roleSnapshot, right.roleSnapshot)
+    && left.antigravityOrchestrator?.planner === right.antigravityOrchestrator?.planner
+    && left.antigravityOrchestrator?.executor === right.antigravityOrchestrator?.executor
+    && sameCredentialRefs(left.credentialRefs, right.credentialRefs)
+}
+
+export function publishSelection(sessionId: string, next: SelectionState, options: { readonly authoritative?: boolean } = {}): void {
   const roleCleared = next.roleSlug === ''
   const normalized: SelectionState = {
     adapterId: next.adapterId,
@@ -394,10 +559,25 @@ export function publishSelection(sessionId: string, next: SelectionState): void 
     ...(!roleCleared && next.roleSlug ? { roleSlug: next.roleSlug } : {}),
     ...(!roleCleared && next.roleSnapshot !== undefined ? { roleSnapshot: next.roleSnapshot } : {}),
   }
+  const previous = selections.get(sessionId)
+  const unchanged = sameSelectionState(previous, normalized)
+  clearSessionRetryTimer(sessionId)
   selections.set(sessionId, normalized)
   selectionLastUsed.set(sessionId, Date.now())
-  publishSessionSelection(sessionId, normalized.adapterId, roleCleared ? null : normalized.roleSnapshot)
-  for (const listener of selectionListeners.get(sessionId) ?? []) listener()
+  if (previous?.adapterId !== normalized.adapterId) selectionReconciledHints.delete(sessionId)
+  const cachedAdapter = sessionAdapterId(sessionId)
+  const preserveExternalCacheHint = options.authoritative !== true
+    && normalized.adapterId === DSH_NATIVE_SESSION_ADAPTER_ID
+    && normalizeExternalAdapterHint(cachedAdapter) !== undefined
+  const expectedRole = roleCleared ? undefined : normalized.roleSnapshot
+  const shouldPublishAdapterCache = !preserveExternalCacheHint
+    && (!unchanged || cachedAdapter !== normalized.adapterId || !sameRoleSnapshot(sessionRoleSnapshot(sessionId), expectedRole))
+  if (shouldPublishAdapterCache) {
+    publishSessionSelection(sessionId, normalized.adapterId, roleCleared ? null : normalized.roleSnapshot)
+  }
+  if (!unchanged) {
+    for (const listener of selectionListeners.get(sessionId) ?? []) listener()
+  }
 }
 
 /**
@@ -421,7 +601,7 @@ export function registerCliConversationSlots(
     id: 'codingns4dsh-agent',
     order: -20,
     label: t('cli.agentSelector'),
-    inject: (sessionId: string) => ({ rpc, sessionId, locale }),
+    inject: (sessionId: string) => ({ rpc, sessionId, locale, settings }),
   }, AgentSlot))
   const disposeModel = slots.inject('conversation.input.right', () => slots.register({
     name: 'conversation.input.right',
@@ -459,9 +639,17 @@ function NativeApprovalSlot(props: CliSlotProps & {
   readonly select: (value: string) => Promise<boolean>
 }): ReactElement | null {
   const t = useCodingNsTranslator(props.codingnsLocale)
-  const session = props.useSession?.((value) => value)
-  const sessionId = props.sessionId ?? session?.sessionId
-  const [selection, update] = useSelection(sessionId, props.rpc)
+  const approvalSessionKey = props.useSession?.((value) => (
+    value === undefined
+      ? ''
+      : `${value.sessionId ?? ''}\u0000${value.running === true || (value.queue?.length ?? 0) > 0 ? '1' : '0'}\u0000${externalAdapterFromModelSelection(value.modelSelection) ?? ''}`
+  ))
+  const approvalSessionParts = approvalSessionKey ? approvalSessionKey.split('\u0000') : undefined
+  const sessionAvailable = approvalSessionParts !== undefined
+  const storeSessionId = approvalSessionParts?.[0] || undefined
+  const sessionId = props.sessionId ?? storeSessionId
+  const modelSelectionAdapterId = approvalSessionParts?.[2] || undefined
+  const [selection, update] = useSelection(sessionId, props.rpc, modelSelectionAdapterId)
   const [pending, setPending] = useState(false)
   const [failed, setFailed] = useState(false)
   const [confirming, setConfirming] = useState(false)
@@ -469,9 +657,10 @@ function NativeApprovalSlot(props: CliSlotProps & {
   const confirmChoice = useRef<((approved: boolean) => void) | null>(null)
   const inherited = props.useProjection?.('permissions') as { readonly currentValue?: string } | undefined
   const currentValue = nativeApprovalCurrentValue(selection.adapterId, selection.nativeApprovalMode, inherited?.currentValue)
-  const nextTurn = session?.running === true || (session?.queue?.length ?? 0) > 0
+  const nextTurn = approvalSessionParts?.[1] === '1'
+  const approvalSession = sessionAvailable ? { running: nextTurn } : undefined
   const disabledReason = pending ? 'saving'
-    : sessionId === undefined || session === undefined ? 'unavailable' : undefined
+    : sessionId === undefined || !sessionAvailable ? 'unavailable' : undefined
   useEffect(() => { setFailed(false) }, [sessionId, selection.adapterId])
   useEffect(() => {
     setConfirming(false)
@@ -492,7 +681,7 @@ function NativeApprovalSlot(props: CliSlotProps & {
     style: { position: 'relative', display: 'inline-flex', alignItems: 'center', flexShrink: 0, whiteSpace: 'nowrap' } },
     createElement(props.NativePermission, {
       ...props, key: selection.adapterId,
-      locked: pending || confirming || sessionId === undefined || !canChangeNativeApproval(session) || (keepNativePresets && props.locked),
+      locked: pending || confirming || sessionId === undefined || !canChangeNativeApproval(approvalSession) || (keepNativePresets && props.locked),
       usePermissionCatalog: (select: (state: NativePermissionCatalogState) => unknown) => {
         if (!keepNativePresets) return select({ value: catalog })
         const native = props.usePermissionCatalog?.(state => state)
@@ -512,7 +701,7 @@ function NativeApprovalSlot(props: CliSlotProps & {
       },
       select: async (value: string): Promise<boolean> => {
         const next = nativeApprovalModeForValue(selection.adapterId, value)
-        if (pending || confirmChoice.current !== null || !canChangeNativeApproval(session) || (keepNativePresets && props.locked)) return false
+        if (pending || confirmChoice.current !== null || !canChangeNativeApproval(approvalSession) || (keepNativePresets && props.locked)) return false
         if (next === undefined) {
           if (!keepNativePresets) return false
           if (selection.nativeApprovalMode !== 'full-access-confirm') return props.select(value)
@@ -553,12 +742,37 @@ function NativeApprovalSlot(props: CliSlotProps & {
   )
 }
 
+function isLocalAgentRolesEnabled(settings: CodingNsClientServices['settings'] | undefined): boolean {
+  return typeof settings?.getSnapshot === 'function'
+    ? settings.getSnapshot().value?.modules?.agentRoles !== false
+    : true
+}
+
+function useLocalAgentRolesEnabled(settings: CodingNsClientServices['settings'] | undefined): boolean {
+  return useSyncExternalStore(
+    (listener) => (typeof settings?.subscribe === 'function' ? settings.subscribe(listener) : () => undefined),
+    () => isLocalAgentRolesEnabled(settings),
+    () => isLocalAgentRolesEnabled(settings),
+  )
+}
+
 function AgentSlot(props: CliSlotProps): ReactElement {
   const t = useCodingNsTranslator(props.locale)
-  const session = props.useSession?.((value) => value)
-  const sessionId = props.sessionId ?? session?.sessionId
-  const [selection, update] = useSelection(sessionId, props.rpc)
-  const rolesState = useAgentRoles(props.rpc, props.locale.getSnapshot().active)
+  const agentSessionKey = props.useSession?.((value) => (
+    value === undefined
+      ? ''
+      : `${value.sessionId ?? ''}\u0000${isSessionLocked(value) ? '1' : '0'}\u0000${value.running === true ? '1' : '0'}\u0000${value.awaitingFirstTurn === true ? '1' : '0'}\u0000${externalAdapterFromModelSelection(value.modelSelection) ?? ''}`
+  ))
+  const agentSessionParts = agentSessionKey ? agentSessionKey.split('\u0000') : undefined
+  const sessionId = props.sessionId ?? (agentSessionParts?.[0] || undefined)
+  const sessionLocked = agentSessionParts?.[1] === '1'
+  const roleSessionState = agentSessionParts === undefined
+    ? undefined
+    : { running: agentSessionParts[2] === '1', awaitingFirstTurn: agentSessionParts[3] === '1' }
+  const modelSelectionAdapterId = agentSessionParts?.[4] || undefined
+  const [selection, update] = useSelection(sessionId, props.rpc, modelSelectionAdapterId)
+  const localRolesEnabled = useLocalAgentRolesEnabled(props.settings)
+  const rolesState = useAgentRoles(props.rpc, props.locale.getSnapshot().active, localRolesEnabled)
   const [agents, setAgents] = useState<readonly CodingNsCliAdapterDescriptor[]>([{ id: 'dsh', name: 'DeepSeek Harness', installed: true, enabled: true, version: null, command: null }])
   const [catalogFailed, setCatalogFailed] = useState(false)
   const [catalogRetry, setCatalogRetry] = useState(0)
@@ -580,7 +794,7 @@ function AgentSlot(props: CliSlotProps): ReactElement {
   const menuScreenLeftRef = useRef<number | null>(shouldReopenAgentMenu(sessionId) ? lastAgentMenuGeometry.screenLeft : null)
   // 外层容器（如桌面端的页面卡片）会裁掉超出的部分，菜单宽度不能超过它的可见宽度。
   const [menuWidthLimit, setMenuWidthLimit] = useState<number | null>(null)
-  const locked = isSessionLocked(session)
+  const locked = sessionLocked
   const crossHost = useCrossHostAgentHost(sessionId, props.locale)
   // 角色指令由运行 Agent 的主机读取：Agent 跑在 Peerhost 上时只列那台主机的角色。
   const agentHostId = agentHostIdForSession(sessionId)
@@ -588,8 +802,9 @@ function AgentSlot(props: CliSlotProps): ReactElement {
   const [viewHostId, setViewHostId] = useState(agentHostId)
   const sessionHostCatalog = useHostCatalog(agentHostId)
   const viewCatalog = useHostCatalog(viewHostId)
-  const roles = agentHostId === 'local' ? rolesState.roles : (sessionHostCatalog.roles ?? [])
-  const listRoles = viewHostId === 'local' ? rolesState.roles : (viewCatalog.roles ?? [])
+  const roles = agentHostId === 'local' ? (localRolesEnabled ? rolesState.roles : []) : (sessionHostCatalog.roles ?? [])
+  const listRoles = viewHostId === 'local' ? (localRolesEnabled ? rolesState.roles : []) : (viewCatalog.roles ?? [])
+  const showSessionRole = agentHostId !== 'local' || localRolesEnabled
   const listRemote = viewHostId !== 'local'
   const sessionRemote = agentHostId !== 'local'
 
@@ -743,16 +958,26 @@ function AgentSlot(props: CliSlotProps): ReactElement {
     try { void Promise.resolve(requestPeerHostAggregateRefresh()).catch(() => undefined) } catch { /* 刷新失败不影响菜单 */ }
   }, [open, hasCrossHost])
 
-  const current = agents.find((agent) => agent.id === selection.adapterId) ?? agents[0]!
+  const matchedAgent = agents.find((agent) => agent.id === selection.adapterId)
+  const fallbackVisual = matchedAgent === undefined && selection.adapterId !== 'dsh'
+    ? providerVisual(selection.adapterId, t)
+    : undefined
+  const current = matchedAgent ?? (fallbackVisual === undefined
+    ? agents[0]!
+    : { id: selection.adapterId, name: fallbackVisual.displayName })
   const cachedRoleSnapshot = sessionId !== undefined && !selections.has(sessionId)
     ? sessionRoleSnapshot(sessionId)
     : undefined
   const roleComposer = resolveRoleComposerState({
-    selectionRoleSlug: selection.roleSlug,
-    selectionRoleSnapshot: selection.roleSnapshot,
-    cachedRoleSnapshot,
+    ...(showSessionRole
+      ? {
+          selectionRoleSlug: selection.roleSlug,
+          selectionRoleSnapshot: selection.roleSnapshot,
+          cachedRoleSnapshot,
+        }
+      : {}),
     roles,
-    session,
+    session: roleSessionState,
   })
   const activeRoleSnapshot = roleComposer.roleSnapshot
 
@@ -767,6 +992,7 @@ function AgentSlot(props: CliSlotProps): ReactElement {
     commitSelection({ adapterId: agent.id, roleSlug: '' })
   }
   const chooseRole = (role: AgentRole): void => {
+    if (viewHostId === 'local' && !localRolesEnabled) return
     const adapter = (listAgents ?? agents).find((item) => item.id === role.adapterId)
     if (locked || agentsLoading || sessionId === undefined || (adapter !== undefined && (!adapter.installed || !adapter.enabled))) return
     commitSelection({
@@ -844,7 +1070,7 @@ function AgentSlot(props: CliSlotProps): ReactElement {
     )
   }
   const renderAgent = (agent: CodingNsCliAdapterDescriptor, unsupported: boolean): ReactElement => {
-    const selected = !switching && selection.roleSlug === undefined && agent.id === selection.adapterId
+    const selected = !switching && (!showSessionRole || selection.roleSlug === undefined) && agent.id === selection.adapterId
     const available = !unsupported && agent.installed && agent.enabled
     const icon = providerIconUrl(agent.id)
     return createElement('button', { key: `${unsupported ? 'unsupported-' : ''}${agent.id}`, type: 'button', className: 'codingns4dsh-agent-option', role: 'menuitemradio', 'aria-checked': selected, 'data-selected': String(selected), disabled: !available, onClick: () => choose(agent), style: { ...agentOptionStyle, cursor: available ? 'pointer' : 'not-allowed', opacity: available ? 1 : 0.45 } },
@@ -1062,9 +1288,13 @@ function AgentHostCarousel(props: {
   useEffect(() => {
     const scroller = scrollerRef.current
     if (scroller === null || typeof ResizeObserver === 'undefined') return
-    const observer = new ResizeObserver(() => scrollToHost(latest.current.focusedHostId, false))
+    const frame = createLayoutFrame(scroller.ownerDocument.defaultView, () => scrollToHost(latest.current.focusedHostId, false))
+    const observer = new ResizeObserver(frame.schedule)
     observer.observe(scroller)
-    return () => observer.disconnect()
+    return () => {
+      observer.disconnect()
+      frame.dispose()
+    }
   }, [])
 
   const commit = (hostId: string): void => {
@@ -1459,10 +1689,14 @@ function ModelName({ label, loading }: ModelNameProps): ReactElement {
     }
     updateOverflow()
     if (typeof ResizeObserver === 'undefined') return
-    const observer = new ResizeObserver(updateOverflow)
+    const frame = createLayoutFrame(window, updateOverflow)
+    const observer = new ResizeObserver(frame.schedule)
     if (viewportRef.current !== null) observer.observe(viewportRef.current)
     if (contentRef.current !== null) observer.observe(contentRef.current)
-    return () => observer.disconnect()
+    return () => {
+      observer.disconnect()
+      frame.dispose()
+    }
   }, [label])
 
   const contentStyle = {
@@ -1536,10 +1770,16 @@ function useTeamModeToggle(props: CliSlotProps, sessionId: string | undefined, a
 function ModelSlot(props: CliSlotProps): ReactElement | null {
   // 语言词典中的中文值仍保留“正在加载模型列表…”语义，切换语言时由 t() 取值。
   const t = useCodingNsTranslator(props.locale)
-  const session = props.useSession?.((value) => value)
-  const sessionId = props.sessionId ?? session?.sessionId
-  const [selection, update] = useSelection(sessionId, props.rpc)
-  const teamMode = useTeamModeToggle(props, sessionId, selection.adapterId, isSessionLocked(session))
+  const modelSessionKey = props.useSession?.((value) => (
+    value === undefined
+      ? ''
+      : `${value.sessionId ?? ''}\u0000${isSessionLocked(value) ? '1' : '0'}\u0000${externalAdapterFromModelSelection(value.modelSelection) ?? ''}`
+  ))
+  const modelSessionParts = modelSessionKey ? modelSessionKey.split('\u0000') : undefined
+  const sessionId = props.sessionId ?? (modelSessionParts?.[0] || undefined)
+  const modelSelectionAdapterId = modelSessionParts?.[2] || undefined
+  const [selection, update] = useSelection(sessionId, props.rpc, modelSelectionAdapterId)
+  const teamMode = useTeamModeToggle(props, sessionId, selection.adapterId, modelSessionParts?.[1] === '1')
   const [catalogState, setCatalogState] = useState<ModelCatalogState | null>(null)
   const [refreshingAdapterId, setRefreshingAdapterId] = useState<string | null>(null)
   const [catalogRetry, setCatalogRetry] = useState(0)
@@ -1639,12 +1879,12 @@ function ModelSlot(props: CliSlotProps): ReactElement | null {
         setCatalogState({ sessionId, adapterId, value })
         const normalize = (): void => {
           if (!active) return
-          // session/set 可能正在回填适配器级记忆值；必须等它完成后再补默认值，
-          // 否则目录第一项会先写入 Host，随后覆盖真正的记忆选择。
+          // session/set 与首次 session/get 可能仍在回填真实绑定；必须等已确认配置落位后再补默认值，
+          // 否则目录第一项会先写入 Host，覆盖真正的记忆选择或外部会话已有模型。
           const currentSelection = sessionId === undefined
-            ? selection
-            : selections.get(sessionId) ?? selection
-          if (currentSelection.adapterId !== adapterId) return
+            ? undefined
+            : selections.get(sessionId)
+          if (currentSelection === undefined || currentSelection.adapterId !== adapterId) return
           const model = currentSelection.modelId === undefined
             ? firstModel(value)
             : findModel(value, currentSelection.modelId)
@@ -1667,11 +1907,12 @@ function ModelSlot(props: CliSlotProps): ReactElement | null {
             })
           }
         }
-        const pending = sessionId === undefined ? undefined : selectionUpdates.get(sessionId)
-        if (pending === undefined) {
+        const pendingUpdate = sessionId === undefined ? undefined : selectionUpdates.get(sessionId)
+        const pendingLoad = sessionId === undefined ? undefined : selectionLoads.get(sessionId)
+        if (pendingUpdate === undefined && pendingLoad === undefined) {
           normalize()
         } else {
-          void pending.promise.then(normalize).catch(normalize)
+          void Promise.allSettled([pendingUpdate?.promise, pendingLoad?.promise]).then(normalize)
         }
       })
       .catch(() => {
@@ -1716,15 +1957,17 @@ function ModelSlot(props: CliSlotProps): ReactElement | null {
       ))
     }
     updateMenuPosition()
-    window.addEventListener('resize', updateMenuPosition)
-    window.addEventListener('scroll', updateMenuPosition, true)
-    window.visualViewport?.addEventListener('resize', updateMenuPosition)
-    window.visualViewport?.addEventListener('scroll', updateMenuPosition)
+    const frame = createLayoutFrame(window, updateMenuPosition)
+    window.addEventListener('resize', frame.schedule)
+    window.addEventListener('scroll', frame.schedule, true)
+    window.visualViewport?.addEventListener('resize', frame.schedule)
+    window.visualViewport?.addEventListener('scroll', frame.schedule)
     return () => {
-      window.removeEventListener('resize', updateMenuPosition)
-      window.removeEventListener('scroll', updateMenuPosition, true)
-      window.visualViewport?.removeEventListener('resize', updateMenuPosition)
-      window.visualViewport?.removeEventListener('scroll', updateMenuPosition)
+      frame.dispose()
+      window.removeEventListener('resize', frame.schedule)
+      window.removeEventListener('scroll', frame.schedule, true)
+      window.visualViewport?.removeEventListener('resize', frame.schedule)
+      window.visualViewport?.removeEventListener('scroll', frame.schedule)
     }
   }, [open, pane])
 

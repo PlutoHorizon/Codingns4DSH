@@ -3,7 +3,8 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-client-connection'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { admitCodingNsPeer, isCodingNsOwnerPeer } from '../dsh-capabilities/host/connection-peer-adapter.js'
-import { CODINGNS_SETTINGS_NAMESPACE, isCodingNsSettingsEntryId, type CodingNsSettings } from '../shared/contracts/config.js'
+import { CODINGNS_SETTINGS_NAMESPACE, pickCodingNsSettingsEntry, type CodingNsSettings } from '../shared/contracts/config.js'
+import { getActiveLegacyMigration } from './legacy-package-migration.js'
 import { MagpieInstallDetectionService } from './cli-adapters/magpie-detection.js'
 import type { MagpieInstallDetection } from '../shared/contracts/magpie-management.js'
 import { debugInfo, debugWarn } from '../shared/debug.js'
@@ -152,10 +153,11 @@ export function registerCodingNsRpc(ctx: Context, table: CodingNsRpcTable, setti
       // DSH 0.1.7 的 connection.rpc.handle() 会在当前插件 Fiber 中再次读取
       // webServer；该 Fiber 没有 webServer 注入时会直接抛错。这里使用当前
       // Host 已明确注入的 webServer 注册插件自有前缀，避免 Host RPC 装配中断。
+      const desktopHost = isDesktopHostContext(ctx, connection)
       const unregisterChannel = webServer.register({
         kind: 'prefix',
         path: '/codingns',
-        handler: (request: IncomingMessage, response: ServerResponse) => handleChannelRequest(request, response, connection, handler),
+        handler: (request: IncomingMessage, response: ServerResponse) => handleChannelRequest(request, response, connection, handler, webServer, desktopHost),
       })
       debugInfo('codingns4dsh: host rpc channel registered', {
         transport: 'webServer.prefix',
@@ -190,6 +192,8 @@ async function handleChannelRequest(
   response: ServerResponse,
   connection: Context['connection'],
   handler: CodingNsConnectionRpcHandler,
+  webServer: WebServerLike,
+  desktopHost: boolean,
 ): Promise<void> {
   const abortController = new AbortController()
   // IncomingMessage 的 close 也会在请求体正常读完时触发，不能据此取消下载。
@@ -237,7 +241,12 @@ async function handleChannelRequest(
     return
   }
   try {
-    writeRpcResponse(response, body.rpcId, await invokeConnectionRpcHandler(handler, endpoint, body.payload, abortController.signal, admission.peer, isLocalUpdateRequest(request)))
+    const localRequest = isLocalUpdateRequest(request, {
+      desktopHost,
+      ...(typeof webServer.port === 'number' ? { expectedPort: webServer.port } : {}),
+      protocol: webServer.protocol === 'https:' ? 'https:' : 'http:',
+    })
+    writeRpcResponse(response, body.rpcId, await invokeConnectionRpcHandler(handler, endpoint, body.payload, abortController.signal, admission.peer, localRequest))
   } catch (error) {
     response.statusCode = 500
     response.end(`handler failure: ${String(error)}`)
@@ -245,21 +254,92 @@ async function handleChannelRequest(
 }
 
 interface WebServerLike {
+  readonly port?: number
+  readonly protocol?: string
   register(route: { kind: 'prefix'; path: string; handler: (request: IncomingMessage, response: ServerResponse) => void | Promise<void> }): () => void
 }
 
-/** Network provenance comes from the socket and same-origin browser headers, never RPC payloads or forwarded headers. */
-export function isLocalUpdateRequest(request: Pick<IncomingMessage, 'headers' | 'socket'>): boolean {
+export interface LocalUpdateRequestOptions {
+  /** Whether the active Host is running in the DSH Desktop profile with Connection `admit` verification. */
+  readonly desktopHost?: boolean
+  /** Expected local HTTP(S) listening port (`webServer.port` or `request.socket.localPort`). */
+  readonly expectedPort?: number
+  /** Listener protocol used when normalizing default Host ports (`http:` -> 80, `https:` -> 443). */
+  readonly protocol?: 'http:' | 'https:'
+}
+
+function isDesktopHostContext(ctx: Context, connection: Context['connection']): boolean {
+  const service = connection as { admit?: unknown } | undefined
+  if (typeof service?.admit !== 'function') return false
+  try {
+    const getter = Reflect.get(ctx as object, 'get')
+    const profile = typeof getter === 'function'
+      ? getter.call(ctx, 'profileContext') as { name?: unknown } | undefined
+      : Reflect.get(ctx as object, 'profileContext') as { name?: unknown } | undefined
+    return profile?.name === 'desktop'
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Network provenance comes from the socket and same-origin browser headers, never RPC payloads or forwarded headers.
+ *
+ * DSH Desktop (`@deepseek-ai/dsh-desktop` `forwardWebRequest`) validates the renderer's `dsh-app://app` origin in
+ * the Electron main process, strips `host`/`origin`/`cookie`/`sec-fetch-site`, attaches the Desktop-private
+ * `dsh-desktop-session` cookie (which never enters any browser cookie jar), and forwards over loopback. On a
+ * Desktop Host (`profileContext.name === 'desktop'` with `connection.admit`), after `admitCodingNsPeer` verifies
+ * that exclusive Desktop session cookie with no `authorization` header, accept the loopback request on the exact
+ * local listening port as local.
+ */
+export function isLocalUpdateRequest(
+  request: Pick<IncomingMessage, 'headers' | 'socket'>,
+  options: LocalUpdateRequestOptions = {},
+): boolean {
   const address = request.socket.remoteAddress
   if (address !== '127.0.0.1' && address !== '::1' && address !== '::ffff:127.0.0.1') return false
+  if (request.headers['sec-fetch-site'] === 'cross-site') return false
+  if (request.headers['x-codingns-relayed'] !== undefined) return false
   const origin = request.headers.origin
-  if (typeof origin !== 'string') return false
+  if (typeof origin === 'string') {
+    try {
+      const url = new URL(origin)
+      return ['http:', 'https:'].includes(url.protocol)
+        && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
+        && url.host === request.headers.host
+    } catch { return false }
+  }
+  const expectedPort = options.expectedPort ?? request.socket.localPort
+  return origin === undefined
+    && options.desktopHost === true
+    && request.headers.authorization === undefined
+    && typeof expectedPort === 'number'
+    && isLoopbackHostHeader(request.headers.host, expectedPort, options.protocol ?? 'http:')
+    && hasExclusiveDesktopSessionCookie(request.headers.cookie)
+}
+
+function isLoopbackHostHeader(host: string | undefined, expectedPort: number, protocol: 'http:' | 'https:'): boolean {
+  if (typeof host !== 'string' || host === '' || /\s/u.test(host)) return false
+  if (!Number.isInteger(expectedPort) || expectedPort <= 0 || expectedPort > 65535) return false
   try {
-    const url = new URL(origin)
-    return ['http:', 'https:'].includes(url.protocol)
-      && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
-      && url.host === request.headers.host && request.headers['sec-fetch-site'] !== 'cross-site'
+    const url = new URL(`${protocol}//${host}`)
+    if (!['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) return false
+    if (url.pathname !== '/' || url.search !== '' || url.hash !== '' || url.username !== '' || url.password !== '') return false
+    const effectivePort = url.port === '' ? (protocol === 'https:' ? 443 : 80) : Number(url.port)
+    return effectivePort === expectedPort
   } catch { return false }
+}
+
+function hasExclusiveDesktopSessionCookie(cookie: string | undefined): boolean {
+  if (typeof cookie !== 'string') return false
+  const parts = cookie.split(';').map((part) => part.trim()).filter((part) => part !== '')
+  if (parts.length !== 1) return false
+  const entry = parts[0]!
+  const equals = entry.indexOf('=')
+  if (equals <= 0) return false
+  const name = entry.slice(0, equals).trim()
+  const value = entry.slice(equals + 1).trim()
+  return name === 'dsh-desktop-session' && /^[A-Za-z0-9_-]{32,128}$/u.test(value)
 }
 
 function endpointFromChannelUrl(rawUrl: string | undefined): string | undefined {
@@ -320,7 +400,7 @@ const CODINGNS_RPC_ENDPOINTS = [
   'magpie/management/snapshot', 'magpie/management/provider/update', 'magpie/management/group/update', 'magpie/management/account/update', 'magpie/management/detection',
   'sessionDeletion/prepare', 'sessionDeletion/commit', 'sessionDeletion/status', 'sessionDeletion/cancel', 'sessionDeletion/list',
   'archiveTimestamps/list',
-  'sessionCleanup/list', 'sessionCleanup/previewTrash', 'sessionCleanup/trash', 'sessionCleanup/listTrash', 'sessionCleanup/restore', 'sessionCleanup/purge',
+  'sessionCleanup/list', 'sessionCleanup/previewTrash', 'sessionCleanup/trash', 'sessionCleanup/listTrash', 'sessionCleanup/restore', 'sessionCleanup/purge', 'sessionCleanup/evictMemory',
   'cloudComputer/list', 'cloudComputer/pair', 'cloudComputer/update', 'cloudComputer/remove', 'cloudComputer/setDefault', 'cloudComputer/check', 'cloudComputer/restart',
   'cloudComputer/sessions/list', 'cloudComputer/sessions/create', 'cloudComputer/sessions/close', 'cloudComputer/session/binding',
   'cloudComputer/lock/acquire', 'cloudComputer/lock/takeover', 'cloudComputer/lock/release', 'cloudComputer/lock/heartbeat',
@@ -357,12 +437,15 @@ export function createCodingNsSettingsRpcHandler(
       const input = parseSettingsMutation(payload)
       await assertMagpieInstalled(input.ops, detectMagpie)
       await assertWorkspaceMcpKeyConfigured(input.ops, options.workspaceMcpApiKeyConfigured)
+      // 旧配置还在往新条目迁移时先排队；迁移会推进条目版本号，之前读到的版本号随之作废。
+      const waitedForMigration = await getActiveLegacyMigration()?.settled() === true
+      const expectedRevision = waitedForMigration ? undefined : input.expectedRevision
       if (typeof provider.mutate === 'function') {
-        await provider.mutate(resolveCodingNsSettingsNamespace(provider), input.ops, input.expectedRevision)
+        await provider.mutate(resolveCodingNsSettingsNamespace(provider), input.ops, expectedRevision)
       } else if (typeof provider.update === 'function') {
-        await provider.update(resolveCodingNsSettingsNamespace(provider), operationsToPatch(input.ops), input.expectedRevision)
+        await provider.update(resolveCodingNsSettingsNamespace(provider), operationsToPatch(input.ops), expectedRevision)
       } else {
-        throw new CodingNsRpcError('CODINGNS_SETTINGS_UNAVAILABLE', 'Codingns4DSH 设置提供器不支持写入')
+        throw new CodingNsRpcError('CODINGNS_SETTINGS_UNAVAILABLE', 'DSH More Agents 设置提供器不支持写入')
       }
       return readCodingNsSettings(provider)
     }
@@ -372,7 +455,13 @@ export function createCodingNsSettingsRpcHandler(
 
 function readCodingNsSettings(provider: DshHostSettingsProvider): { value: CodingNsSettings; revision: number } {
   const descriptor = findCodingNsSettingsDescriptor(provider)
-  if (descriptor === undefined) throw new CodingNsRpcError('CODINGNS_SETTINGS_UNAVAILABLE', 'Codingns4DSH 设置尚未注册')
+  const legacyFallback = getActiveLegacyMigration()?.fallbackSettings()
+  if (legacyFallback !== undefined) {
+    // 迁移进行中：浏览器看到的也是旧配置，和 Host 实际生效的保持一致。
+    const { cliSessions: _sessions, zcodeInstallDirectory: _zcode, ...clientValue } = legacyFallback
+    return { value: clientValue, revision: descriptor?.revision ?? 0 }
+  }
+  if (descriptor === undefined) throw new CodingNsRpcError('CODINGNS_SETTINGS_UNAVAILABLE', 'DSH More Agents 设置尚未注册')
   // 0.1.7 的 ConfigForm namespace 由 Bundle entry id 决定。包名改为 scoped 后，
   // descriptor.ns 可能是 `@jingyi0605/codingns4dsh`，不能继续固定读取旧的 `codingns`。
   const providerValue = typeof provider.get === 'function'
@@ -386,7 +475,7 @@ function readCodingNsSettings(provider: DshHostSettingsProvider): { value: Codin
 }
 
 function findCodingNsSettingsDescriptor(provider: Pick<DshHostSettingsProvider, 'describe'>) {
-  return provider.describe({ redactSecrets: true }).find((item) => isCodingNsSettingsEntryId(item.ns))
+  return pickCodingNsSettingsEntry(provider.describe({ redactSecrets: true }))
 }
 
 function resolveCodingNsSettingsNamespace(provider: Pick<DshHostSettingsProvider, 'describe'>): string {
@@ -484,12 +573,12 @@ function operationsToPatch(operations: readonly CodingNsSettingsOperation[]): Re
 
 function isAllowedSettingsPath(path: readonly string[]): boolean {
   if (path.length === 1) return ['controlBaseUrl', 'controlBaseUrls', 'terminalEnhancement', 'workspaceSessionEnhancement', 'fileManagement', 'mobileAccess', 'subscriptionUsage', 'subscriptionReports', 'sessionTranslation', 'gitManagement'].includes(path[0] ?? '')
-  if (path[0] === 'modules') return path.length === 2 && ['lanAccess', 'reverseProxy', 'cliAdapters', 'magpieManagement', 'terminalEnhancement', 'workspaceSessionEnhancement', 'debug', 'gitManagement', 'fileManagement', 'mobileAccess', 'peerHost', 'sessionTranslation', 'workspaceMcp', 'workspaceMcpLanAccess', 'credentials', 'cloudComputer'].includes(path[1] ?? '')
+  if (path[0] === 'modules') return path.length === 2 && ['lanAccess', 'reverseProxy', 'cliAdapters', 'magpieManagement', 'agentRoles', 'terminalEnhancement', 'workspaceSessionEnhancement', 'debug', 'gitManagement', 'fileManagement', 'mobileAccess', 'peerHost', 'sessionTranslation', 'workspaceMcp', 'workspaceMcpLanAccess', 'credentials', 'cloudComputer'].includes(path[1] ?? '')
   if (path[0] === 'workspaceSessionEnhancement') {
     return path.length === 2 && [
       'showAdapterLogo', 'showArchivedSessions', 'showWorkspaceHiding', 'hiddenWorkspaceIds',
       'showSubscriptionUsage', 'showQuickPhrases', 'showSkillQuickReference', 'optimizeSessionTitles', 'rememberConversationRightbarRatio',
-      'enableSessionDeletion', 'showDesktopRefreshButton', 'quickPhrases', 'quickPhrasesSeeded',
+      'enableSessionDeletion', 'showDesktopRefreshButton', 'unifySidebarScroll', 'quickPhrases', 'quickPhrasesSeeded',
     ].includes(path[1] ?? '')
   }
   if (path[0] === 'mobileAccess') {

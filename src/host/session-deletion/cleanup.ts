@@ -6,6 +6,7 @@ import {
   readService,
   readSpillCleanupAdapter,
   readWorkspaceCleanupAdapter,
+  shouldSkipSearchIndexReconcile,
   spillSessionDirName,
   type DshSessionPersistenceLike,
 } from '../../dsh-capabilities/host/session-deletion-adapter.js'
@@ -148,10 +149,16 @@ async function cleanupWorkspaceRegistry(sessionId: string, dshContext: unknown):
     throw new Error('workspaceRegistry does not support required cleanup methods')
   }
   for (const workspace of registry.list()) {
-    await workspace.detachSession(sessionId)
+    if (workspace.sessionIds.includes(sessionId)) {
+      await workspace.detachSession(sessionId)
+    }
   }
-  await registry.unarchiveSession(sessionId)
-  await registry.unpinSession(sessionId)
+  if (registry.archivedSessionIds === undefined || registry.archivedSessionIds.includes(sessionId)) {
+    await registry.unarchiveSession(sessionId)
+  }
+  if (registry.pinnedSessionIds === undefined || registry.pinnedSessionIds.includes(sessionId)) {
+    await registry.unpinSession(sessionId)
+  }
 
   // Verify accounting is clear after mutations.
   const remainingMember = registry.list().some((workspace) => workspace.sessionIds.includes(sessionId))
@@ -242,6 +249,7 @@ async function reconcileSearchIndex(
     if (readService(dshContext, 'sessionQuery') === undefined) return
     throw new Error('sessionQuery does not expose search reconciliation methods')
   }
+  if (shouldSkipSearchIndexReconcile(sessionQuery)) return
   const exec = signal === undefined ? undefined : { signal }
   let eventFound = false
   try {

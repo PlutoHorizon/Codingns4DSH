@@ -162,6 +162,9 @@ export function startWorkspaceSessionArchiveDom(
         ? snapshot.workspaceIds[0]
         : undefined
       const headers = findWorkspaceHeaders(dom)
+      if (existingNodes.length === 0 && headers.length > 0 && headers.every((header) => header.getAttribute('aria-expanded') === 'false')) {
+        return
+      }
       const buttons = findMoreSessionButtons(dom)
       const useWorkspaceOrder = buttons.length === snapshot.workspaceIds.length
       const syncedWorkspaceIds = new Set<string>()
@@ -182,6 +185,24 @@ export function startWorkspaceSessionArchiveDom(
           ...(onCancelPendingDeletion === undefined ? {} : { onCancelPendingDeletion }),
         }))
       }
+      const syncCollapsedEntry = (workspaceId: string, items: readonly ArchivedSessionItem[]): void => {
+        // 折叠态且尚未挂载归档入口时无需向上查找容器或创建不可见节点；
+        // 已有节点则原地隐藏保留，避免重建和重复容器扫描。
+        const existing = reusableByWorkspace.get(workspaceId)
+        if (existing !== undefined) {
+          staleEntries.delete(existing)
+          const expectedCount = String(items.length)
+          const expectedText = t('archive.entryCount', { count: items.length })
+          if (existing.getAttribute(WORKSPACE_SESSION_ARCHIVE_COUNT_ATTRIBUTE) !== expectedCount
+            || existing.getAttribute(WORKSPACE_SESSION_ARCHIVE_EXPANDED_ATTRIBUTE) !== 'false'
+            || existing.textContent !== expectedText) {
+            mutateDom(() => {
+              applyArchiveEntryState(existing, items.length, false, expectedText, t)
+            })
+          }
+        }
+        syncedWorkspaceIds.add(workspaceId)
+      }
       for (const [index, button] of buttons.entries()) {
         const workspaceId = resolveCachedWorkspaceId(button)
           ?? onlyWorkspaceId
@@ -189,6 +210,10 @@ export function startWorkspaceSessionArchiveDom(
         if (workspaceId === undefined || syncedWorkspaceIds.has(workspaceId)) continue
         const items = snapshot.byWorkspace.get(workspaceId) ?? []
         if (items.length === 0) continue
+        if (expandedByWorkspace.get(workspaceId) === false) {
+          syncCollapsedEntry(workspaceId, items)
+          continue
+        }
         const container = findWorkspaceContainer(button, workspaceId, resolveCachedWorkspaceId)
         if (container === null) continue
         const anchor = directChildFor(container, button)
@@ -200,7 +225,7 @@ export function startWorkspaceSessionArchiveDom(
           beforeNode: anchor,
           workspaceId,
           items,
-          expanded: expandedByWorkspace.get(workspaceId) ?? true,
+          expanded: true,
           onOpen: openModalFor(workspaceId),
           dom,
           t,
@@ -216,6 +241,10 @@ export function startWorkspaceSessionArchiveDom(
         if (workspaceId === undefined || syncedWorkspaceIds.has(workspaceId)) continue
         const items = snapshot.byWorkspace.get(workspaceId) ?? []
         if (items.length === 0) continue
+        if (header.getAttribute('aria-expanded') === 'false') {
+          syncCollapsedEntry(workspaceId, items)
+          continue
+        }
         const container = findWorkspaceContainer(header, workspaceId, resolveCachedWorkspaceId)
         if (container === null) continue
         const moreButton = [...container.querySelectorAll<HTMLElement>('button')].find(isMoreSessionButton)
@@ -228,7 +257,7 @@ export function startWorkspaceSessionArchiveDom(
           beforeNode: anchor,
           workspaceId,
           items,
-          expanded: header.getAttribute('aria-expanded') !== 'false',
+          expanded: true,
           onOpen: openModalFor(workspaceId),
           dom,
           t,
@@ -580,6 +609,7 @@ function findMoreSessionButtons(dom: Pick<Document, 'querySelectorAll'>): HTMLEl
   if (roots.length === 0) return [...dom.querySelectorAll<HTMLElement>('button')].filter(isMoreSessionButton)
   const buttons = new Set<HTMLElement>()
   for (const root of roots) {
+    if (root.closest?.('[data-sidebar-right-panel], .workbench-auxiliary') != null) continue
     for (const button of root.querySelectorAll<HTMLElement>('button')) buttons.add(button)
   }
   return [...buttons].filter(isMoreSessionButton)
@@ -587,6 +617,7 @@ function findMoreSessionButtons(dom: Pick<Document, 'querySelectorAll'>): HTMLEl
 
 export function findWorkspaceHeaders(dom: Pick<Document, 'querySelectorAll'>): HTMLElement[] {
   return [...dom.querySelectorAll<HTMLElement>('[role="treeitem"][aria-expanded]')]
+    .filter((row) => row.closest?.('[data-sidebar-right-panel], .workbench-auxiliary') == null)
 }
 
 export function resolveWorkspaceId(element: Element): string | undefined {
@@ -698,6 +729,7 @@ function hasRelevantArchiveMutation(mutations: readonly MutationRecord[]): boole
   for (const mutation of mutations) {
     if (mutation.type === 'attributes') {
       const target = mutation.target
+      if (isElementLike(target) && target.closest?.('[data-sidebar-right-panel], .workbench-auxiliary') != null) continue
       if (isElementLike(target) && typeof target.getAttribute === 'function') {
         if (target.getAttribute('role') === 'treeitem') return true
         continue
@@ -724,8 +756,9 @@ function isElementLike(node: unknown): node is Element {
 
 function isInsideNonWorkspacePane(element: Element): boolean {
   if (typeof element.closest !== 'function') return false
+  if (element.closest('[data-sidebar-right-panel], .workbench-auxiliary') != null) return true
   if (element.closest('[role="tree"]') !== null) return false
-  return element.closest('[data-conversation-session], [data-sidebar-right-panel]') !== null
+  return element.closest('[data-conversation-session]') !== null
 }
 
 function isWorkspaceTreeContext(element: Element): boolean {
@@ -736,7 +769,7 @@ function isWorkspaceTreeContext(element: Element): boolean {
 function hasArchiveRelevantNodes(nodes: NodeList | readonly Node[] | undefined, inRow: boolean): boolean {
   if (nodes === undefined || nodes.length === 0) return false
   for (const node of nodes) {
-    if (!isElementLike(node)) continue
+    if (!isElementLike(node) || node.matches?.('[data-sidebar-right-panel], .workbench-auxiliary')) continue
     if (typeof node.getAttribute === 'function') {
       const role = node.getAttribute('role')
       if (role === 'tree' || role === 'treeitem' || node.getAttribute(WORKSPACE_SESSION_ARCHIVE_ATTRIBUTE) !== null) return true
@@ -763,17 +796,17 @@ export function findWorkspaceContainer(
   let current = anchor.parentElement
   let fallback: HTMLElement | null = null
   for (let depth = 0; depth < 8 && current !== null; depth += 1) {
-    // 找不到明确的工作区边界时不能继续向上回退到整个侧栏；否则归档入口
-    // 会被追加到所有工作区之后，变成截图中的独立底部条目。
+    // 找不到明确的工作区边界时不能继续向上回退到整个侧栏；一旦包含其他工作区
+    // header，更上层祖先必然同样包含它们，直接停止避免继续向上重复扫描整棵树。
     if (containsForeignWorkspaceHeader(current, anchor, workspaceId, resolveId)) {
-      current = current.parentElement
-      continue
+      break
     }
     fallback = current
     for (const button of current.querySelectorAll<HTMLElement>('button')) {
       if (isMoreSessionButton(button) && (button === anchor || resolveId(button) === workspaceId)) return current
     }
     for (const row of current.querySelectorAll<HTMLElement>('[role="treeitem"]')) {
+      if (row.closest?.('[data-sidebar-right-panel], .workbench-auxiliary') != null) continue
       if (row !== anchor && row.getAttribute('aria-expanded') === null) return current
     }
     current = current.parentElement
@@ -788,6 +821,7 @@ function containsForeignWorkspaceHeader(
   resolveId: (element: Element) => string | undefined,
 ): boolean {
   for (const row of container.querySelectorAll<HTMLElement>('[role="treeitem"]')) {
+    if (row.closest?.('[data-sidebar-right-panel], .workbench-auxiliary') != null) continue
     if (row === anchor || row.getAttribute('aria-expanded') === null) continue
     const rowWorkspaceId = resolveId(row)
     // 未能解析的另一个工作区也不能被当成当前工作区的容器处理。

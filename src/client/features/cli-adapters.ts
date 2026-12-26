@@ -19,6 +19,7 @@ import { useCodingNsTranslator } from '../locale.js'
 import { CliSettingsDialog } from '../cli-settings-dialog.js'
 import { registerHistoryConversationUi } from '../history-conversation.js'
 import { registerExternalToolStreamUi } from '../external-tool-stream.js'
+import { registerExternalContextInjectionFilter } from '../external-context-injection.js'
 import { registerExternalTerminalJobsUi } from '../external-terminal-jobs.js'
 import type { DshSessionPanelActivitiesAdapter } from '../../dsh-capabilities/client/session-panel-activities-adapter.js'
 import { readNativeTranslationDefault } from '../native-translation-default.js'
@@ -141,6 +142,7 @@ export const cliAdaptersFeature: CodingNsClientFeatureModule = {
     const envSubscriptionStrip = startEnvironmentSubscriptionStrip({
       rpc: context.services.rpc,
       ...(context.services.locale === undefined ? {} : { locale: context.services.locale }),
+      ...(context.services.uiContext === undefined ? {} : { uiContext: context.services.uiContext }),
       getRefreshIntervalMins: () => normalizeSubscriptionUsageSettings(
         context.services.settings.getSnapshot().value?.subscriptionUsage,
       ).refreshIntervalMins,
@@ -179,6 +181,7 @@ export const cliAdaptersFeature: CodingNsClientFeatureModule = {
         rpc: context.services.rpc,
         locale: context.services.locale,
         dshVersion: context.services.dshVersion,
+        settings: context.services.settings,
       }))
     }
     context.resources.add(registerZcodeWorkflowUi(context.services))
@@ -187,6 +190,7 @@ export const cliAdaptersFeature: CodingNsClientFeatureModule = {
     if (slots === undefined) return
     context.resources.add(registerExternalToolStreamUi(context.services))
     context.resources.add(registerHistoryConversationUi(context.services))
+    context.resources.add(registerExternalContextInjectionFilter(context.services))
     // CLI Slot 带有浏览器图片资源，启用模块时再加载，避免 Node 侧读取 Client 元数据时解析图片。
     const { registerCliConversationSlots } = await import('../cli-slots.js')
     // 原生会话的翻译开关默认值由会话翻译模块注册；未启用该模块时按关闭处理。

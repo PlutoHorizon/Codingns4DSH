@@ -1,7 +1,8 @@
+import { createLayoutFrame } from './layout-frame.js'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type { CodingNsCliAdapterDescriptor } from '../shared/contracts/cli-adapter.js'
-import type { CodingNsRpcClient } from './features/types.js'
+import type { CodingNsClientServices, CodingNsRpcClient } from './features/types.js'
 import { useCodingNsTranslator, type CodingNsLocale } from './locale.js'
 import { adapterCatalogWithDsh, callCliRpc } from './cli-catalog.js'
 import type { CodingNsCliModelCatalog } from '../shared/contracts/cli-adapter.js'
@@ -176,6 +177,13 @@ export interface RegisterDelegateCommandOptions {
   readonly rpc: CodingNsRpcClient
   readonly locale: CodingNsLocale
   readonly dshVersion?: string
+  readonly settings?: CodingNsClientServices['settings']
+}
+
+function isLocalAgentRolesEnabled(settings: CodingNsClientServices['settings'] | undefined): boolean {
+  return typeof settings?.getSnapshot === 'function'
+    ? settings.getSnapshot().value?.modules?.agentRoles !== false
+    : true
 }
 
 /**
@@ -262,7 +270,9 @@ function registerDelegateCommandIn(ctx: Context, options: RegisterDelegateComman
             }
             const [catalog, rolesState] = await Promise.all([
               callCliRpc<readonly CodingNsCliAdapterDescriptor[]>(options.rpc, 'catalog', payload, signal),
-              refreshAgentRoles(options.rpc, { locale: options.locale.getSnapshot().active, signal }).catch(() => ({ roles: [] })),
+              isLocalAgentRolesEnabled(options.settings)
+                ? refreshAgentRoles(options.rpc, { locale: options.locale.getSnapshot().active, signal }).catch(() => ({ roles: [] }))
+                : Promise.resolve({ roles: [] }),
             ])
             if (signal.aborted) return []
             const fullCatalog = adapterCatalogWithDsh(catalog, options.dshVersion)
@@ -650,8 +660,9 @@ function registerDelegateHashShortcut(ctx: Context, options: RegisterDelegateCom
     const gap = 6
     const minEdge = 8
     const below = rect.bottom + gap
-    const above = rect.top - gap - popup.offsetHeight
-    const maxTop = viewportTop + viewportHeight - minEdge - popup.offsetHeight
+    const popupHeight = popup.offsetHeight
+    const above = rect.top - gap - popupHeight
+    const maxTop = viewportTop + viewportHeight - minEdge - popupHeight
     // 移动端输入框通常贴在视口底部，优先向上展开，避免弹层被软键盘裁掉。
     const top = above >= viewportTop + minEdge
       ? above
@@ -1085,8 +1096,11 @@ function registerDelegateHashShortcut(ctx: Context, options: RegisterDelegateCom
     const loadCatalog = (): Promise<readonly CodingNsCliAdapterDescriptor[]> =>
       callCliRpc<readonly CodingNsCliAdapterDescriptor[]>(options.rpc, 'catalog', { sessionId }, signal)
     // 角色读取失败只是没有角色，不拖累适配器；放进 Promise 链里，同步抛错也按失败处理。
-    const loadRoles = (): Promise<{ readonly roles: AgentRoleList }> =>
-      Promise.resolve().then(() => refreshAgentRoles(options.rpc, { locale: options.locale.getSnapshot().active, signal })).catch(() => ({ roles: [] as AgentRoleList }))
+    const loadRoles = (): Promise<{ readonly roles: AgentRoleList }> => (
+      isLocalAgentRolesEnabled(options.settings)
+        ? Promise.resolve().then(() => refreshAgentRoles(options.rpc, { locale: options.locale.getSnapshot().active, signal })).catch(() => ({ roles: [] as AgentRoleList }))
+        : Promise.resolve({ roles: [] as AgentRoleList })
+    )
     const capability = callCliRpc<DelegateCapability>(options.rpc, 'delegate/capability', { sessionId }, signal)
     const known = adapterListCache.get(sessionId)?.data.capability.supported === true
     const early = known ? { catalog: loadCatalog(), roles: loadRoles() } : undefined
@@ -1314,7 +1328,10 @@ function registerDelegateHashShortcut(ctx: Context, options: RegisterDelegateCom
       }
     }
   }
-  const onResize = (): void => position()
+  const positionFrame = createLayoutFrame(window, position)
+  const onResize = (): void => {
+    if (popup !== undefined) positionFrame.schedule()
+  }
   const unsubscribeCatalog = subscribeAdapterCatalogChanged(options.rpc, (change) => {
     if (change.kind !== 'models' || popup === undefined || popupMode !== 'model' || popupAdapter === undefined || popupAdapter.id !== change.adapterId) return
     const catalog = getModelCatalogCache(options.rpc, popupSessionId).get(popupAdapter.id)
@@ -1330,6 +1347,7 @@ function registerDelegateHashShortcut(ctx: Context, options: RegisterDelegateCom
   window.visualViewport?.addEventListener('resize', onResize)
   window.visualViewport?.addEventListener('scroll', onResize)
   const dispose = (): void => {
+    positionFrame.dispose()
     unsubscribeCatalog()
     close()
     cancelRefresh()

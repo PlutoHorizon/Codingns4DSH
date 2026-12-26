@@ -5,8 +5,6 @@
  * 资源释放由注册表负责，设置里的模块开关通过 watch 驱动 reconcile。入口本身
  * 只负责装配，不承载任何具体业务逻辑，因此新增模块不需要修改这个文件。
  */
-import { homedir } from 'node:os'
-import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { FeatureRegistry } from '../features/registry.js'
 import { captureRestartFeatureStates, DEFAULT_SESSION_HANDLE_EVICTION_SETTINGS, enabledFeatureNames, type CodingNsSettings, type SessionHandleEvictionSettings } from '../shared/contracts/config.js'
@@ -14,7 +12,7 @@ import { HOST_FEATURES, createHostFeatures } from './features/index.js'
 import type { CodingNsHostServices } from './features/types.js'
 import { registerCodingNsRpc } from './rpc.js'
 import { CodingNsRpcError, CodingNsRpcTable } from './rpc-table.js'
-import { cleanupLegacyAssistantSettings, registerCodingNsSettings } from './settings.js'
+import { cleanupLegacyAssistantSettings, prepareLegacySettingsMigration, registerCodingNsSettings } from './settings.js'
 import { createCodingNsNativeSessionBridge } from './native-session-bridge.js'
 import { createSessionTranslationService } from './features/session-translation-service.js'
 import { installTerminalController } from './terminal/startup.js'
@@ -52,7 +50,10 @@ import { resolveHostPushLocale } from './browser-text.js'
 import { getAdapterRegistry } from './cli-adapters/registry-holder.js'
 import { AgentRoleService } from './roles/service.js'
 import { ArchiveTimestampTracker } from './session-cleanup/archive-timestamps.js'
+import { ArchivedSessionAutoEvictor } from './session-cleanup/live-eviction.js'
 import { installActivationFailureLog } from './activation-failure-log.js'
+import { detectPackageConflict, installPackageConflictNotice, readLoader } from './package-conflict.js'
+import { CODINGNS_PACKAGE_NAME } from '../shared/contracts/plugin-update.js'
 
 export async function apply(ctx?: Context): Promise<void> {
   if (ctx === undefined) return
@@ -61,6 +62,14 @@ export async function apply(ctx?: Context): Promise<void> {
   activationLog('apply')
   if (typeof ctx.effect === 'function') {
     ctx.effect(() => () => activationLog('dispose'), 'codingns4dsh: 组件启动诊断')
+  }
+  // 新旧两个包同时启用会重复注册同一批路由、Typert 和 RPC，DSH 直接崩溃。
+  // 发现另一个包仍在启用时，一个服务都不注册，只在网页上放一条说明。
+  const packageConflict = detectPackageConflict(readLoader(ctx), CODINGNS_PACKAGE_NAME)
+  if (packageConflict !== undefined) {
+    const profile = Reflect.get(ctx as object, 'profileContext') as { name?: unknown } | undefined
+    installPackageConflictNotice(ctx, packageConflict, typeof profile?.name === 'string' ? profile.name : undefined)
+    return
   }
   let sessionHandleEviction: SessionHandleEvictionController | undefined
   const dshVersion = await detectRuntimeDshVersion()
@@ -198,8 +207,13 @@ export async function apply(ctx?: Context): Promise<void> {
     }
     hostCtx.effect(() => disposeCleanupSubscription, 'codingns4dsh: stale assistant settings cleanup')
     await cleanupLegacySettings()
+    // 老用户升级包名：必须在任何设置读取（尤其是只在启动时读一次的终端开关）之前，
+    // 先决定是否按旧包名的配置生效。
+    const legacyMigration = await prepareLegacySettingsMigration(hostCtx)
     // 注入回调是子 Fiber；配置必须从拥有插件 Config 的入口 Fiber 读取。
     const settings = registerCodingNsSettings(settingsContext, () => ctx.fiber.config)
+    // 新条目激活后，把旧配置写进去；期间用户的设置写入会排队等它完成。
+    legacyMigration?.start(settingsContext.settings)
     indexInjectionSettings = settings
     debugInfo('codingns4dsh: host settings registered')
     hostCtx.effect(() => registerProviderIconRoutes(hostCtx.connection.fetch), 'codingns4dsh: 提供商图标资源')
@@ -242,12 +256,14 @@ export async function apply(ctx?: Context): Promise<void> {
     const credentialBroker = new CredentialBroker({ service: credentialService })
     // Track archive timestamps unconditionally on Host startup so sidebar archive views
     // and cleanup share one durable source without waiting for sessionPersistence capability probes.
-    const archiveTimestampsStateDir = process.env.CODINGNS4DSH_STATE_DIR?.trim() || join(homedir(), '.config', 'codingns4dsh')
+    const archiveTimestampsStateDir = resolveStateDirectory()
     const archiveTimestamps = new ArchiveTimestampTracker({
       stateDirectory: archiveTimestampsStateDir,
       dshContext: hostCtx,
     })
     hostCtx.effect(() => () => archiveTimestamps.dispose(), 'codingns4dsh: 会话归档时间追踪')
+    const archivedAutoEvictor = new ArchivedSessionAutoEvictor({ dshContext: hostCtx })
+    hostCtx.effect(() => () => archivedAutoEvictor.dispose(), 'codingns4dsh: 归档会话自动内存释放')
     const webServerPort = (hostCtx as Context & { webServer: { port?: number } }).webServer.port
     const browserEntryUrl = capabilityProfile.capabilities.get('web.browser-entry-url')?.value as BrowserEntryUrl | undefined
     const dshWebAuthenticatedUrl = webServerPort === undefined ? undefined : browserEntryUrl?.(`http://127.0.0.1:${webServerPort}`)
@@ -776,3 +792,4 @@ export {
   type PeerHostDiagnosticSink,
   type PeerHostDiagnosticSnapshot,
 } from './modules/peer-host/peer-host-diagnostics.js'
+import { resolveStateDirectory } from './state-directory.js'

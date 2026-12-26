@@ -19,7 +19,7 @@ const hostVersion = execFileSync('/usr/bin/plutil', ['-extract','CFBundleShortVe
 const resources = join(hostApp, 'Resources')
 const installed = process.env.CODINGNS_VERIFY_MODULES || join(process.env.HOME, '.dsh/profiles/desktop/node_modules')
 const profile = join(root, 'profile')
-const plugin = join(profile, 'node_modules/@jingyi0605/codingns4dsh')
+const plugin = join(profile, 'node_modules/@jingyi0605/dsh-more-agents')
 const cwd = join(root, 'workspace')
 const codexHome = join(root, 'codex')
 const wanted = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex'
@@ -62,14 +62,14 @@ try {
   await Promise.all([mkdir(profile), mkdir(cwd), mkdir(codexHome)])
   execFileSync('/bin/cp', ['-cR', installed, join(profile, 'node_modules')])
   if (artifact) {
-    await rm(plugin, { recursive: true })
+    await rm(plugin, { recursive: true, force: true })
     await mkdir(plugin)
     execFileSync('/usr/bin/tar', ['-xzf', artifact, '--strip-components', '1', '-C', plugin])
   }
   const version = JSON.parse(await readFile(join(plugin, 'package.json'))).version
   await writeFile(join(profile, 'package.json'), JSON.stringify({ name: 'bundled-codex-history-check', private: true,
-    dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', '@jingyi0605/codingns4dsh'] } },
-    dependencies: { '@jingyi0605/codingns4dsh': version } }))
+    dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', '@jingyi0605/dsh-more-agents'] } },
+    dependencies: { '@jingyi0605/dsh-more-agents': version } }))
   await Promise.all(['cordis.yml', 'cordis.patch.yml'].map(file => writeFile(join(profile, file), '[]\n')))
   await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve))
   const modelOrigin = `http://127.0.0.1:${server.address().port}`

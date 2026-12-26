@@ -1,9 +1,11 @@
+import { watchAnchorLayout } from './layout-frame.js'
 import { createElement, useCallback, useEffect, useRef, useState } from 'react'
 import type { CSSProperties, ReactElement } from 'react'
 import { createPortal } from 'react-dom'
 import { createRoot, type Root } from 'react-dom/client'
 import {
   hasDisplayableSubscriptionUsage, quotaIssueKey, QUOTA_MAX_AGE_MS, type QuotaIssue,
+  isSubscriptionUsageFresh,
   type CliSubscriptionGroup,
   type CliSubscriptionGroupWindow,
   type CliSubscriptionOverviewAdapterResult,
@@ -17,10 +19,12 @@ import {
   type ProviderBalanceUsage,
   type Sub2ApiUsage,
 } from '../shared/contracts/subscription.js'
+import { parseVirtualSessionId, parseVirtualWorkspaceId } from '../shared/contracts/peer-host.js'
 import { callCliRpc } from './cli-catalog.js'
 import {
   affectsEnvironment, detectActiveDshSessionId, environmentAttributes, findEnvironmentCardAnchor, mutationElement, workspaceTree,
 } from './cloud-computer-session-preview.js'
+import { getCrossHostBinding, subscribeCrossHostBindings } from './cross-host-bindings-store.js'
 import { subscribeAdapterCatalogChanged } from './adapter-catalog-watch.js'
 import type { CodingNsRpcClient } from './features/types.js'
 import { uiFontSize } from './font-scale.js'
@@ -50,9 +54,89 @@ const FALLBACK_LOCALE = {
   register: () => () => undefined,
 } as unknown as CodingNsLocale
 
-/** Separates persisted usage snapshots by active session so Host data cannot bleed across views. */
-export function environmentSubscriptionCacheKey(sessionId?: string): string {
-  const normalized = sessionId?.trim() ?? ''
+interface NativeUiWorkspaceContext {
+  get(name: string): unknown
+}
+
+interface NativeSelectionStore {
+  getSnapshot(): unknown
+  subscribe(listener: () => void): () => void
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined
+}
+
+function readNativeSelectionStore(uiContext?: NativeUiWorkspaceContext): NativeSelectionStore | undefined {
+  try {
+    const service = asRecord(uiContext?.get('uiWorkspace'))
+    const store = asRecord(service?.selection)
+    if (typeof store?.getSnapshot !== 'function' || typeof store.subscribe !== 'function') return undefined
+    return store as unknown as NativeSelectionStore
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Resolves the target Host identity (`'local'` or a remote PeerHost ID) that owns
+ * subscription quotas for the active session, matching `createPeerHostPageTransport`.
+ */
+export function resolveEnvironmentSubscriptionHostId(
+  sessionId?: string,
+  options: { readonly uiContext?: NativeUiWorkspaceContext; readonly document?: Document } = {},
+): string {
+  const trimmedSessionId = sessionId?.trim() ?? ''
+  if (trimmedSessionId !== '') {
+    const virtualSession = parseVirtualSessionId(trimmedSessionId)
+    if (virtualSession !== null) return virtualSession.hostId
+    const crossHost = getCrossHostBinding(trimmedSessionId)
+    if (crossHost !== undefined) return crossHost.agentHostId
+  }
+
+  const selectionStore = readNativeSelectionStore(options.uiContext)
+  if (selectionStore !== undefined) {
+    const selected = asRecord(selectionStore.getSnapshot())
+    const selectedSessionId = typeof selected?.sessionId === 'string'
+      ? selected.sessionId
+      : typeof asRecord(selected?.subagentAddress)?.parentSessionId === 'string'
+        ? String(asRecord(selected?.subagentAddress)?.parentSessionId)
+        : undefined
+    if (selectedSessionId !== undefined && selectedSessionId.trim() !== '') {
+      const crossHost = getCrossHostBinding(selectedSessionId)
+      if (crossHost !== undefined) return crossHost.agentHostId
+      const virtualSelected = parseVirtualSessionId(selectedSessionId)
+      if (virtualSelected !== null) return virtualSelected.hostId
+    }
+    if (typeof selected?.workspaceId === 'string' && selected.workspaceId.trim() !== '') {
+      const virtualWorkspace = parseVirtualWorkspaceId(selected.workspaceId)
+      if (virtualWorkspace !== null) return virtualWorkspace.targetHostId ?? 'local'
+    }
+    return 'local'
+  }
+
+  const pathname = options.document?.defaultView?.location?.pathname
+    ?? (typeof window !== 'undefined' ? window.location.pathname : undefined)
+  if (typeof pathname === 'string') {
+    const match = pathname.match(/\/workspaces\/([^/]+)/u)
+    if (match?.[1] !== undefined) {
+      try {
+        const parsedWorkspace = parseVirtualWorkspaceId(decodeURIComponent(match[1]))
+        if (parsedWorkspace !== null) return parsedWorkspace.targetHostId ?? 'local'
+      } catch {
+        // Ignore malformed workspace URI segments.
+      }
+    }
+  }
+
+  return 'local'
+}
+
+/** Separates persisted usage snapshots by Host scope so PeerHost data cannot bleed across views. */
+export function environmentSubscriptionCacheKey(scope?: string): string {
+  const normalized = scope?.trim() ?? ''
   return normalized !== ''
     ? `${ENVIRONMENT_SUBSCRIPTION_CACHE_KEY}:${encodeURIComponent(normalized)}`
     : ENVIRONMENT_SUBSCRIPTION_CACHE_KEY
@@ -124,6 +208,8 @@ export interface EnvironmentSubscriptionStripOptions {
   readonly rpc: CodingNsRpcClient
   readonly locale?: CodingNsLocale
   readonly getRefreshIntervalMins?: () => number
+  readonly uiContext?: NativeUiWorkspaceContext
+  readonly resolveHostId?: (sessionId?: string) => string
   readonly document?: Document
 }
 
@@ -400,6 +486,15 @@ export function presentAdapterOverview(
     } else if (usage.sub2api !== undefined) {
       appendSub2ApiPresentation(usage.sub2api, balances, t)
     }
+  }
+
+  const resetCredits = usage.resetCredits ?? null
+  if (resetCredits !== null && resetCredits.availableCount > 0) {
+    balances.push({
+      key: 'reset-credits',
+      label: t('usage.resetCreditsLabel'),
+      value: t('usage.resetCreditsCount', { count: resetCredits.availableCount }),
+    })
   }
 
   if (windows.length === 0 && balances.length === 0) return null
@@ -1202,8 +1297,11 @@ export function EnvironmentSubscriptionOverview({
   hostEl,
   dom,
   storage,
+  resolveHostId,
+  subscribeHostChange,
   onVisibilityChange,
   registerExternalRefresh,
+  registerExternalSyncHost,
 }: {
   readonly rpc: CodingNsRpcClient
   readonly locale?: CodingNsLocale
@@ -1211,16 +1309,41 @@ export function EnvironmentSubscriptionOverview({
   readonly hostEl: HTMLElement
   readonly dom: Document
   readonly storage?: OverviewStorageLike | null
+  readonly resolveHostId?: (sessionId?: string) => string
+  readonly subscribeHostChange?: (listener: () => void) => () => void
   readonly onVisibilityChange?: (visible: boolean) => void
   readonly registerExternalRefresh?: (fn: ((force?: boolean) => void) | null) => void
+  readonly registerExternalSyncHost?: (fn: (() => void) | null) => void
 }): ReactElement | null {
   const t = useCodingNsTranslator(locale ?? FALLBACK_LOCALE)
   const resolvedStorage = storage === undefined ? resolveBrowserStorage(dom) : storage
-  const initialCacheKey = environmentSubscriptionCacheKey(detectActiveDshSessionId(dom))
+  const resolveActiveHostId = useCallback((): string => {
+    const activeSessionId = detectActiveDshSessionId(dom)
+    return resolveHostId !== undefined
+      ? resolveHostId(activeSessionId)
+      : resolveEnvironmentSubscriptionHostId(activeSessionId, { document: dom })
+  }, [dom, resolveHostId])
+
+  const initialHostIdRef = useRef<string | null>(null)
+  if (initialHostIdRef.current === null) {
+    initialHostIdRef.current = resolveActiveHostId()
+  }
+  const initialHostId = initialHostIdRef.current
+  const initialCacheKey = environmentSubscriptionCacheKey(initialHostId)
+  const hostIdRef = useRef(initialHostId)
   const cacheKeyRef = useRef(initialCacheKey)
-  // A persisted snapshot may belong to the previous Host when DSH exposes only
-  // a real session ID. Wait for the current Host query before showing quota data.
-  const [snapshot, setSnapshot] = useState<CliSubscriptionOverviewSnapshot | null>(null)
+  const [snapshot, setSnapshot] = useState<CliSubscriptionOverviewSnapshot | null>(() =>
+    readCachedOverviewSnapshot(resolvedStorage, initialCacheKey),
+  )
+  const snapshotRef = useRef(snapshot)
+  snapshotRef.current = snapshot
+  const loadedHostRef = useRef<string | null>(snapshot !== null ? initialHostId : null)
+  const lastVerifiedAtRef = useRef<Map<string, number>>(
+    snapshot !== null && Number.isFinite(Date.parse(snapshot.capturedAt))
+      ? new Map([[initialHostId, Date.parse(snapshot.capturedAt)]])
+      : new Map(),
+  )
+  const inFlightHostRef = useRef<string | null>(null)
   const [open, setOpen] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
   const [issues, setIssues] = useState<Record<string, QuotaIssue>>({})
@@ -1263,26 +1386,49 @@ export function EnvironmentSubscriptionOverview({
   }, [hasItems, hostEl, onVisibilityChange])
 
   const commitSnapshotUpdate = useCallback((
+    targetCacheKey: string,
     updater: (prev: CliSubscriptionOverviewSnapshot | null) => CliSubscriptionOverviewSnapshot | null,
   ): void => {
     setSnapshot((prev) => {
       const next = updater(prev)
       if (next === prev) return prev
-      writeCachedOverviewSnapshot(next, resolvedStorage, cacheKeyRef.current)
+      snapshotRef.current = next
+      writeCachedOverviewSnapshot(next, resolvedStorage, targetCacheKey)
       return next
     })
   }, [resolvedStorage])
 
-  const loadOverview = useCallback((force: boolean = false): void => {
+  const isSnapshotFreshForInterval = useCallback((
+    hostId: string,
+    candidate: CliSubscriptionOverviewSnapshot | null,
+  ): boolean => {
+    if (candidate === null || candidate.entries.length === 0) return false
+    const mins = getRefreshIntervalMins?.() ?? DEFAULT_REFRESH_INTERVAL_MINS
+    const parsedCaptured = Date.parse(candidate.capturedAt)
+    const verifiedAt = lastVerifiedAtRef.current.get(hostId)
+    const latestMs = Number.isFinite(parsedCaptured)
+      ? Math.max(parsedCaptured, verifiedAt ?? 0)
+      : (verifiedAt ?? Number.NaN)
+    return isSubscriptionUsageFresh(latestMs, Date.now(), mins)
+  }, [getRefreshIntervalMins])
+
+  const loadOverview = useCallback((force: boolean = false, explicitHostId?: string): void => {
     const id = ++requestIdRef.current
-    const sessionId = detectActiveDshSessionId(dom)?.trim()
-    const nextCacheKey = environmentSubscriptionCacheKey(sessionId)
-    if (cacheKeyRef.current !== nextCacheKey) {
-      cacheKeyRef.current = nextCacheKey
-      setSnapshot(null)
+    const targetHostId = explicitHostId ?? resolveActiveHostId()
+    const targetCacheKey = environmentSubscriptionCacheKey(targetHostId)
+    if (hostIdRef.current !== targetHostId || cacheKeyRef.current !== targetCacheKey) {
       setIssues({})
+      hostIdRef.current = targetHostId
+      cacheKeyRef.current = targetCacheKey
+      const cached = readCachedOverviewSnapshot(resolvedStorage, targetCacheKey)
+      snapshotRef.current = cached
+      setSnapshot(cached)
+      loadedHostRef.current = cached !== null ? targetHostId : null
     }
-    if (force) setRefreshing(true)
+    inFlightHostRef.current = targetHostId
+    if (force) {
+      setRefreshing(true)
+    }
     void (async () => {
       try {
         const discovery = await callCliRpc<CliSubscriptionOverviewCandidatesResult | CliSubscriptionOverviewSnapshot>(
@@ -1295,7 +1441,17 @@ export function EnvironmentSubscriptionOverview({
         // Older Host fallback: returned a full snapshot instead of candidates list.
         if (discovery !== null && typeof discovery === 'object' && 'entries' in discovery && Array.isArray(discovery.entries)) {
           setIssues({})
-          commitSnapshotUpdate((prev) => mergeFullOverviewSnapshot(prev, discovery))
+          loadedHostRef.current = targetHostId
+          const verifiedMs = Date.now()
+          lastVerifiedAtRef.current.set(targetHostId, verifiedMs)
+          commitSnapshotUpdate(targetCacheKey, (prev) => mergeFullOverviewSnapshot(prev, discovery))
+          if (snapshotRef.current !== null) {
+            writeCachedOverviewSnapshot(
+              { ...snapshotRef.current, capturedAt: new Date(verifiedMs).toISOString() },
+              resolvedStorage,
+              targetCacheKey,
+            )
+          }
           return
         }
 
@@ -1315,10 +1471,15 @@ export function EnvironmentSubscriptionOverview({
         setIssues(previous => Object.fromEntries(Object.entries(previous).filter(([key]) => candidateIds.includes(key))))
 
         // Prune adapters that were disabled/uninstalled while keeping all remaining rows intact.
-        commitSnapshotUpdate((prev) => pruneOverviewEntries(prev, candidateIds))
+        commitSnapshotUpdate(targetCacheKey, (prev) => pruneOverviewEntries(prev, candidateIds))
+        loadedHostRef.current = targetHostId
 
-        if (candidates.length === 0) return
+        if (candidates.length === 0) {
+          lastVerifiedAtRef.current.set(targetHostId, Date.now())
+          return
+        }
 
+        let anySucceeded = false
         // Query every candidate independently and merge each result incrementally as it arrives.
         await Promise.allSettled(
           candidates.map(async (candidate) => {
@@ -1335,40 +1496,97 @@ export function EnvironmentSubscriptionOverview({
               if (disposedRef.current || requestIdRef.current !== id) return
               if (result !== null && typeof result === 'object' && typeof result.status === 'string') {
                 report(candidate.id, result.status === 'ok' ? undefined : result.issue ?? 'unavailable')
-                commitSnapshotUpdate((prev) => mergeOverviewAdapterResult(prev, result, candidateIds))
+                if (result.status === 'ok') anySucceeded = true
+                commitSnapshotUpdate(targetCacheKey, (prev) => mergeOverviewAdapterResult(prev, result, candidateIds))
               }
             } catch {
               if (disposedRef.current || requestIdRef.current !== id) return
               report(candidate.id, 'unavailable')
-              commitSnapshotUpdate(prev => mergeOverviewAdapterResult(prev, {
+              commitSnapshotUpdate(targetCacheKey, prev => mergeOverviewAdapterResult(prev, {
                 adapterId: candidate.id, entry: null, status: 'error', capturedAt: new Date().toISOString(),
               }, candidateIds))
             }
           }),
         )
+        if (!disposedRef.current && requestIdRef.current === id && anySucceeded) {
+          const verifiedMs = Date.now()
+          lastVerifiedAtRef.current.set(targetHostId, verifiedMs)
+          if (snapshotRef.current !== null && snapshotRef.current.entries.length > 0) {
+            writeCachedOverviewSnapshot(
+              { ...snapshotRef.current, capturedAt: new Date(verifiedMs).toISOString() },
+              resolvedStorage,
+              targetCacheKey,
+            )
+          }
+        }
       } catch {
         // Keep cached snapshot intact on transient discovery failure.
       } finally {
+        if (inFlightHostRef.current === targetHostId && requestIdRef.current === id) {
+          inFlightHostRef.current = null
+        }
         if (!disposedRef.current && requestIdRef.current === id) {
           setRefreshing(false)
         }
       }
     })()
-  }, [commitSnapshotUpdate, dom, resolvedStorage, rpc])
+  }, [commitSnapshotUpdate, dom, resolveActiveHostId, resolvedStorage, rpc])
+
+  const syncHostScope = useCallback((): void => {
+    const nextHostId = resolveActiveHostId()
+    const nextCacheKey = environmentSubscriptionCacheKey(nextHostId)
+    const mins = getRefreshIntervalMins?.() ?? DEFAULT_REFRESH_INTERVAL_MINS
+
+    if (hostIdRef.current === nextHostId && cacheKeyRef.current === nextCacheKey) {
+      // Switching sessions on the same Host must never clear rings or force upstream fetches.
+      if (loadedHostRef.current === nextHostId && snapshotRef.current !== null) {
+        if (!Number.isFinite(mins) || mins <= 0 || isSnapshotFreshForInterval(nextHostId, snapshotRef.current)) {
+          return
+        }
+      }
+      if (inFlightHostRef.current === nextHostId) return
+      loadOverview(false, nextHostId)
+      return
+    }
+
+    // Active session moved to a different Host: swap immediately to that Host's cached snapshot.
+    hostIdRef.current = nextHostId
+    cacheKeyRef.current = nextCacheKey
+    const cached = readCachedOverviewSnapshot(resolvedStorage, nextCacheKey)
+    snapshotRef.current = cached
+    setSnapshot(cached)
+    loadedHostRef.current = cached !== null ? nextHostId : null
+
+    if (cached !== null && isSnapshotFreshForInterval(nextHostId, cached)) {
+      requestIdRef.current += 1
+      inFlightHostRef.current = null
+      setRefreshing(false)
+      return
+    }
+    loadOverview(false, nextHostId)
+  }, [getRefreshIntervalMins, isSnapshotFreshForInterval, loadOverview, resolveActiveHostId, resolvedStorage])
 
   useEffect(() => {
     disposedRef.current = false
     registerExternalRefresh?.((force = false) => loadOverview(force))
-    loadOverview(false)
+    registerExternalSyncHost?.(() => syncHostScope())
+    if (!isSnapshotFreshForInterval(hostIdRef.current, snapshotRef.current)) {
+      loadOverview(false, hostIdRef.current)
+    }
     const unsubscribeCatalog = subscribeAdapterCatalogChanged(rpc, () => {
-      loadOverview(true)
+      loadOverview(false)
+    })
+    const unsubscribeHost = subscribeHostChange?.(() => {
+      syncHostScope()
     })
     return () => {
       disposedRef.current = true
       registerExternalRefresh?.(null)
+      registerExternalSyncHost?.(null)
       unsubscribeCatalog()
+      unsubscribeHost?.()
     }
-  }, [loadOverview, registerExternalRefresh])
+  }, [isSnapshotFreshForInterval, loadOverview, registerExternalRefresh, registerExternalSyncHost, rpc, subscribeHostChange, syncHostScope])
 
   useEffect(() => {
     const mins = getRefreshIntervalMins?.() ?? DEFAULT_REFRESH_INTERVAL_MINS
@@ -1426,7 +1644,6 @@ export function EnvironmentSubscriptionOverview({
     updatePlacement()
     setNowMs(Date.now())
     const clockTimer = globalThis.setInterval(() => setNowMs(Date.now()), 60_000)
-    const win = dom.defaultView
     const onKeyDown = (event: KeyboardEvent): void => {
       if (event.key === 'Escape') setOpen(false)
     }
@@ -1436,17 +1653,14 @@ export function EnvironmentSubscriptionOverview({
       if (triggerRef.current?.contains(target) || popoverRef.current?.contains(target)) return
       setOpen(false)
     }
-    const onRelayout = (): void => updatePlacement()
+    const stopLayout = watchAnchorLayout(() => triggerRef.current, updatePlacement, dom.defaultView)
     dom.addEventListener('keydown', onKeyDown)
     dom.addEventListener('pointerdown', onPointerDown, true)
-    win?.addEventListener('resize', onRelayout)
-    win?.addEventListener('scroll', onRelayout, true)
     return () => {
       globalThis.clearInterval(clockTimer)
       dom.removeEventListener('keydown', onKeyDown)
       dom.removeEventListener('pointerdown', onPointerDown, true)
-      win?.removeEventListener('resize', onRelayout)
-      win?.removeEventListener('scroll', onRelayout, true)
+      stopLayout()
     }
   }, [dom, open, updatePlacement])
 
@@ -1530,14 +1744,33 @@ export function startEnvironmentSubscriptionStrip(
   installStripStyles(dom)
 
   const storage = resolveBrowserStorage(dom)
+  const resolveHostId = options.resolveHostId
+    ?? ((sessionId?: string) => resolveEnvironmentSubscriptionHostId(sessionId, {
+      ...(options.uiContext === undefined ? {} : { uiContext: options.uiContext }),
+      document: dom,
+    }))
+  const initialHostId = resolveHostId(detectActiveDshSessionId(dom))
+  const initialCached = readCachedOverviewSnapshot(storage, environmentSubscriptionCacheKey(initialHostId))
+  const hasInitialCached = initialCached !== null && initialCached.entries.length > 0
 
   const hostEl = dom.createElement('div')
   hostEl.setAttribute(ENVIRONMENT_SUBSCRIPTION_STRIP_ATTRIBUTE, 'true')
-  hostEl.hidden = true
-  hostEl.style.display = 'none'
+  hostEl.hidden = !hasInitialCached
+  hostEl.style.display = hasInitialCached ? '' : 'none'
+
+  const subscribeHostChange = (listener: () => void): (() => void) => {
+    const unsubBindings = subscribeCrossHostBindings(listener)
+    const selectionStore = readNativeSelectionStore(options.uiContext)
+    const unsubSelection = selectionStore?.subscribe(listener)
+    return () => {
+      unsubBindings()
+      unsubSelection?.()
+    }
+  }
 
   let disposed = false
   let externalRefresh: ((force?: boolean) => void) | null = null
+  let externalSyncHost: (() => void) | null = null
   let root: Root | null = createRoot(hostEl)
 
   root.render(
@@ -1548,14 +1781,19 @@ export function startEnvironmentSubscriptionStrip(
       hostEl,
       dom,
       storage,
+      resolveHostId,
+      subscribeHostChange,
       registerExternalRefresh: (fn) => {
         externalRefresh = fn
+      },
+      registerExternalSyncHost: (fn) => {
+        externalSyncHost = fn
       },
     }),
   )
 
   const mount = observeEnvironmentMount(dom, hostEl, {
-    onSessionChange: () => externalRefresh?.(true),
+    onSessionChange: () => externalSyncHost?.(),
   })
   return {
     refresh(force = false) {
