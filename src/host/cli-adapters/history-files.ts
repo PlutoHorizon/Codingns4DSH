@@ -6,7 +6,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { constants, createZstdDecompress } from 'node:zlib'
 
-export const LOG_LIMIT = 256 * 1024 * 1024
+// Logical bytes across the entire chain, not a limit on an absolute seek position.
+// Compressed inputs are streamed to anonymous files with a shared disk budget.
+export const CHAIN_LIMIT = 1024 * 1024 * 1024
 export const stampOf = (info: Stats) => `${info.size}:${info.mtimeMs}:${info.ctimeMs}`
 type Entry = { handle: FileHandle; size: number; stamp: string }
 const files = new AsyncLocalStorage<Map<string, Entry>>()
@@ -33,7 +35,7 @@ export async function openHistoryFile(path: string, signal?: AbortSignal, previe
     } catch (error) { await handle.close(); throw error }
   }
   const info = await stat(path)
-  if (!info.isFile() || info.size > LOG_LIMIT) throw Error('压缩历史不是有效文件或超过 256 MiB')
+  if (!info.isFile() || info.size > CHAIN_LIMIT) throw Error('压缩历史不是有效文件或超过 1 GiB')
   const stamp = `${info.dev}:${info.ino}:${stampOf(info)}`
   const cache = files.getStore()
   const cached = cache?.get(path)
@@ -46,7 +48,7 @@ export async function openHistoryFile(path: string, signal?: AbortSignal, previe
   try {
     await unlink(temp)
     let size = 0
-    const remaining = LOG_LIMIT - Array.from(cache?.values() ?? []).reduce((total, item) => total + item.size, 0)
+    const remaining = CHAIN_LIMIT - Array.from(cache?.values() ?? []).reduce((total, item) => total + item.size, 0)
     const input = createReadStream(path, { signal })
     const stream = createZstdDecompress({ params: { [constants.ZSTD_d_windowLogMax]: 26 } })
     input.on('error', error => stream.destroy(error))
@@ -54,7 +56,7 @@ export async function openHistoryFile(path: string, signal?: AbortSignal, previe
       for await (const chunk of input.pipe(stream)) {
         signal?.throwIfAborted()
         size += chunk.length
-        if (size > remaining) throw Error('解压历史超过 256 MiB，已停止读取')
+        if (size > remaining) throw Error('解压历史超过 1 GiB，已停止读取')
         await handle.writeFile(chunk)
         // Discovery/probe only need the header or first page. A committed
         // import always validates the complete compressed frame.

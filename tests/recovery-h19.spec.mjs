@@ -161,3 +161,52 @@ test('failed goal with an exact native 502 terminal recovers without replay, inc
  await assert.rejects(run('goal',{last_agent_message:'output'}))
  await assert.rejects(run('goal',{},[{type:'response_item',payload:{type:'function_call',name:'tool'}}]))
 })
+
+for (const mode of ['ok','later','prefix','identity','input','commentary','final','task','thread','no-result',
+  'unknown-command','late-end','missing-end','open-tool','different-compact','partial']) {
+ test('completed live checkpoint '+mode,async t=>{
+  const root=await realpath(await mkdtemp(join(tmpdir(),'completed-')))
+  t.after(()=>rm(root,{recursive:true,force:true}))
+  const reader=new NativeHistoryReader({codex:root})
+  const file=join(root,'head.jsonl'), source={agent:'codex',file,root,providerSessionId:'test'}
+  await writeFile(file,lines([msg('previous import')]))
+  const snap=await reader.snapshot(source)
+  const saved={key:'test',bytes:12,offset:snap.size,identity:snap.identity,prefixLength:snap.size,prefix:await reader.prefix(snap,snap.size)}
+  if(mode==='prefix')saved.prefix='bad'
+  if(mode==='identity')saved.identity='other'
+  const time=Date.parse('2026-01-02')
+  const assistant=text=>({type:'assistant/message',data:{turn:77,message:{content:[{type:'text',text}]}}})
+  const call={type:'tool/call',data:{turn:77,step:4,callId:'codingns-history-77-4-command'}}
+  const result={type:'tool/result',data:{turn:77,step:4,message:{toolCallId:call.data.callId}}}
+  const events=[
+    {type:'turn/start',time,data:{turn:77}},
+    {type:'user/message',data:{source:{kind:'user'},content:[{type:'text',text:'continue'}]}},
+    assistant('progress'),call,result,call,...(mode==='no-result'?[]:[result]),
+    {type:'compaction/end'},assistant('finished'),
+    {type:'turn/end',time:time+(mode==='late-end'?5500:35),data:{turn:77,reason:{kind:'completed'}}},
+    {type:'session/end-seed'}
+  ]
+  const session={seq:events.length,eventAt:i=>events[i]}
+  const message=(role,text)=>({type:'response_item',payload:{type:'message',role,content:[{type:role==='user'?'input_text':'output_text',text}]}})
+  const native=[
+    {type:'event_msg',payload:{type:'thread_settings_applied',thread_id:mode==='thread'?'other':'test'}},
+    marker('task_started'),message('user',mode==='input'?'other':'continue'),
+    message('assistant',mode==='commentary'?'changed':'progress'),
+    {type:'response_item',payload:{type:'custom_tool_call',call_id:'call'}},
+    {type:'event_msg',payload:{type:'item_completed',turn_id:'one',item:{type:'CommandExecution',id:mode==='unknown-command'?'other':'command'}}},
+    ...(mode==='open-tool'?[]:[{type:'response_item',payload:{type:'custom_tool_call_output',call_id:'call'}}]),
+    ...(mode==='different-compact'?[]:[{type:'compacted',payload:{}}]),message('assistant','finished'),
+    ...(mode==='missing-end'?[]:[{type:'event_msg',payload:{type:'task_complete',turn_id:mode==='task'?'other':'one',last_agent_message:mode==='final'?'changed':'finished'}}])
+  ]
+  await appendFile(file,lines(native)+(mode==='partial'?'{':''))
+  const cut=(await reader.snapshot(source)).size
+  if(mode==='later')await appendFile(file,lines([marker('task_started'),msg('next question')]))
+  const run=async()=>planInterruptedCodexSync(reader,source,source,await reader.snapshot(source),saved,session,new Map(),new Map(),new AbortController().signal)
+  if(!['ok','later'].includes(mode)){await assert.rejects(run(),/未能确认/);return}
+  const {page,live}=await run()
+  assert.equal(live,true)
+  assert.deepEqual(page.messages,[])
+  assert.equal(page.offset,cut)
+  if(mode==='later')assert.deepEqual((await reader.page(source,cut)).messages.map(m=>m.text),['next question'])
+ })
+}

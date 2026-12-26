@@ -332,7 +332,7 @@ export class HistoryImportService {
             .map(row => [String(row.id), String(row.hash)]))
           : undefined
         const recovery = oldMessages === undefined ? undefined
-          : await planInterruptedCodexSync(this.reader, previous, source, snapshot, saved, session, oldMessages, state.imported, signal)
+          : await planInterruptedCodexSync(this.reader, previous, source, snapshot, saved, session, oldMessages, state.imported, signal, cursor)
         const page = recovery?.page ?? await this.reader.page(source, offset, signal, snapshot)
         const lookup = db.prepare('SELECT hash FROM messages WHERE source=? AND id=?')
         const insert = db.prepare('INSERT OR IGNORE INTO messages VALUES(?,?,?)')
@@ -387,7 +387,7 @@ export class HistoryImportService {
         await assertStable()
         for (const message of unique) insert.run(key, message.id, pageHashes.get(message.id)!)
         const complete = page.offset === page.size && !page.partial
-        const importedBytes = saved.bytes + page.offset - offset
+        const importedBytes = recovery?.live ? saved.bytes : saved.bytes + page.offset - offset
         db.prepare('UPDATE sources SET source=?,target=?,offset=?,identity=?,prefix=?,prefixLength=?,complete=?,bytes=?,dirty=0 WHERE key=?')
           .run(JSON.stringify(source), target, page.offset, page.identity, hash, page.offset, Number(complete), importedBytes, key)
         return {sessionId:target,imported,complete,offset:page.offset,sourceBytes:page.size}
@@ -467,6 +467,9 @@ export class HistoryImportService {
       && (await this.reader.snapshot(source)).stamp === view.stamp
   }
   async preparePrompt(target: string) {
+    return withHistoryFiles(() => this.preflight(target))
+  }
+  private async preflight(target: string) {
     if (this.saving.has(target)) await this.saving.get(target)
     if (this.disposed || this.liveTargets.has(target) || (!this.db && !existsSync(join(this.root,'index.sqlite')))) return
     const saved = this.database().prepare('SELECT * FROM sources WHERE target=?').get(target) as unknown as Saved | undefined
@@ -485,14 +488,14 @@ export class HistoryImportService {
       if (saved.dirty || !saved.complete || !sameHistoryLayout(previous, source)
         || snapshot.size !== saved.offset || snapshot.identity !== saved.identity) {
         const cursor: HistoryHashCursor = {}
-        const result = await withHistoryFiles(() => runHistoryImport({
+        const result = await runHistoryImport({
           signal, paused: () => false, progress: () => {},
           page: async () => {
             await checkWriter(previous)
             if (this.saved(saved.key).target !== target) throw new Error('导入目标已改变')
             return this.sync(saved.key, target, signal, cursor)
           },
-        }))
+        })
         if (result.state !== 'complete') throw new Error('原生历史仍在写入')
       }
       const current = this.saved(saved.key)
@@ -506,7 +509,7 @@ export class HistoryImportService {
   async beforeTurn(target: string) {
     if (!this.binding(target)) return
     if (this.saving.has(target)) await this.saving.get(target)
-    return this.serial(() => this.claimTurn(target))
+    return this.serial(() => withHistoryFiles(() => this.claimTurn(target)))
   }
   private async claimTurn(target: string) {
     if (this.disposed) return
@@ -538,7 +541,7 @@ export class HistoryImportService {
     if (this.disposed || !this.liveTargets.has(target)) return
     const pending = this.saving.get(target)
     if (pending) return pending
-    const saving = this.finishTurn(target).finally(() => this.saving.delete(target))
+    const saving = withHistoryFiles(() => this.finishTurn(target)).finally(() => this.saving.delete(target))
     this.saving.set(target, saving)
     return saving
   }
@@ -560,7 +563,8 @@ export class HistoryImportService {
         const previous = JSON.parse(saved.source) as Transcript
         const source = await this.reader.resolve(previous)
         const snapshot = await this.reader.snapshot(source)
-        if (await this.reader.prefix(snapshot, saved.prefixLength) !== saved.prefix) {
+        const cursor: HistoryHashCursor = {}
+        if (await this.reader.prefix(snapshot, saved.prefixLength, this.lifetime.signal, cursor) !== saved.prefix) {
           throw new Error('原生历史前缀已改变，保留恢复标记')
         }
         if (sameHistoryLayout(previous, source) && snapshot.identity !== saved.identity) {
@@ -581,7 +585,7 @@ export class HistoryImportService {
           if (page.offset <= offset) throw new Error('原生回合结束后日志尚未完整；保留恢复标记')
           offset = page.offset
         }
-        const hash = await this.reader.prefix(snapshot, offset)
+        const hash = await this.reader.prefix(snapshot, offset, this.lifetime.signal, cursor)
         if ((await this.reader.snapshot(source)).stamp !== snapshot.stamp) throw new Error('续聊期间日志仍在写入')
         const updated = this.database().prepare('UPDATE sources SET source=?,offset=?,identity=?,prefix=?,prefixLength=?,complete=1,dirty=0 WHERE key=? AND target=? AND dirty=1 AND offset=? AND identity=? AND prefix=?')
           .run(JSON.stringify(source), offset, snapshot.identity, hash, offset, saved.key, target, saved.offset, saved.identity, saved.prefix)

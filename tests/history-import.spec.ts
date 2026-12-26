@@ -585,7 +585,7 @@ test('Codex forks verify unowned legacy history via native metadata and isolate 
   } finally { await rm(f.root, {recursive:true,force:true}) }
 })
 
-test('segmented history can exceed 256 MiB without raising per-file or total scan limits', async () => {
+test('seekable history uses a shared 1 GiB chain limit, including large base segments', async () => {
   const { realpath, truncate } = await import('node:fs/promises')
   const f = await fixture()
   try {
@@ -601,7 +601,11 @@ test('segmented history can exceed 256 MiB without raising per-file or total sca
     assert.equal((await f.reader.snapshot(chain)).size, end * 2)
     await assert.rejects(f.reader.snapshot({...chain,bases:Array(5).fill(base)}), /1 GiB/)
     await truncate(source.file, 257 * 1024 * 1024)
-    await assert.rejects(f.reader.snapshot(chain), /单个历史分段/)
+    assert.equal((await f.reader.snapshot(chain)).size, 457 * 1024 * 1024)
+    await truncate(file, 270 * 1024 * 1024)
+    assert.equal((await f.reader.snapshot({...chain,bases:[{file,end:270*1024*1024}]})).size,527*1024*1024)
+    await truncate(source.file, 1024 * 1024 * 1024 + 1)
+    await assert.rejects(f.reader.snapshot(source), /1 GiB/)
   } finally { await rm(f.root, {recursive:true,force:true}) }
 })
 
@@ -660,4 +664,23 @@ test('Codex settings-only recovery requires a complete tail for the same thread'
     assert.equal(await check(settings + '{'), false)
     assert.equal(await check(settings + '{"type":"event_msg","payload":{"type":"task_started"}}\n'), false)
   } finally { await rm(f.root, { recursive: true, force: true }) }
+})
+
+test('Codex reads header and incremental messages beyond 256 MiB without reading the skipped middle',async()=>{
+  const f=await fixture()
+  try {
+    const {truncate}=await import('node:fs/promises')
+    const file=join(f.root,'sessions','2026','large.jsonl')
+    await writeFile(file,JSON.stringify({type:'session_meta',payload:{id:'large',cwd:'/tmp'}})+'\n')
+    const source=(await f.reader.discover('codex')).candidates[0]!
+    const offset=256*1024*1024+100
+    // Sparse padding is deliberately invalid JSON. Only the header and tail may be read.
+    await truncate(file,offset-1)
+    await appendFile(file,'\n'+JSON.stringify({type:'response_item',payload:{type:'message',role:'user',content:'only new'}})+'\n')
+    assert.equal((await f.reader.resolve(source)).providerSessionId,'large')
+    const page=await f.reader.page(source,offset)
+    assert.deepEqual(page.messages.map(m=>m.text),['only new'])
+    assert.equal(page.size,page.offset)
+    assert.equal((await f.reader.page(source,page.offset)).messages.length,0)
+  } finally {await rm(f.root,{recursive:true,force:true})}
 })

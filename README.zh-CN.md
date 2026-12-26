@@ -2,7 +2,7 @@
 
 # DSH More Agents
 
-**[history.27 · DSH 0.3.0-rc.5](docs/history-27.md)** — 从本分支源码构建。下方 npm 安装命令对应上游版本。
+**[history.28 · DSH 0.3.0-rc.5](docs/history-28.md)** — 从本分支源码构建。下方 npm 安装命令对应上游版本。
 
 **在 DSH 里直接用 Claude Code、Codex、Cursor、Gemini、Kimi 等 17+ 个编程 Agent，还能用手机远程操控。**
 

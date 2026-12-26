@@ -1,6 +1,6 @@
 import { agyIds, agyLog, agyMessage, agyMetadata } from './history-antigravity.js'
 import { readCodexThread, type ThreadMetadata } from './history-codex-access.js'
-import { LOG_LIMIT, openHistoryFile, stampOf } from './history-files.js'
+import { CHAIN_LIMIT, openHistoryFile, stampOf } from './history-files.js'
 import { historyTitle } from '../../shared/contracts/history-display.js'
 import { opendir, realpath, stat } from 'node:fs/promises'
 import { basename, join, relative, isAbsolute } from 'node:path'
@@ -12,8 +12,6 @@ import type { HistoryAgent, HistoryCandidate, HistoryMessage } from '../../share
 
 export const HISTORY_LINE_LIMIT = 32 * 1024 * 1024
 export const HISTORY_PAGE_BYTES = 1024 * 1024
-// Segments are paged individually. Keep the single-file and scratch limits independent.
-const CHAIN_LIMIT = 1024 * 1024 * 1024
 const textLimit = 32768
 const AGENT_CREATED = 'agent_created_thread'
 export function digest(value: string): string { return createHash('sha256').update(value).digest('hex') }
@@ -65,7 +63,9 @@ export async function readLines(file: string, start: number, budget = HISTORY_PA
   const {handle,info,size,close} = await openHistoryFile(file, signal, start === 0 && boundary === undefined ? budget : undefined)
   try {
     const limit = boundary ?? size
-    if (limit > LOG_LIMIT) throw new Error('原生日志超过 256 MiB，停止导入以限制扫描开销')
+    // A header probe or a small tail read never needs the entire file in RAM.
+    // snapshot() checks total admitted bytes, including referenced segments.
+    if (!Number.isSafeInteger(start) || start < 0 || !Number.isSafeInteger(limit)) throw new Error('历史游标无效')
     if (!info.isFile() || start > limit || limit > size) throw new Error('历史文件已替换或截断，请重新检查来源')
     const lines: { start: number; end: number; value: Record<string, any> }[] = []
     let offset = start, position = start, pendingBytes = 0
@@ -339,7 +339,7 @@ export class NativeHistoryReader {
       signal?.throwIfAborted()
       const { thread_id: id, end_byte_offset: end } = object(reference)
       if (typeof id !== 'string' || !new RegExp(`^${ROLLOUT_UUID}$`, 'iu').test(id)
-        || !Number.isSafeInteger(end) || end <= 0 || end > LOG_LIMIT || bases.length >= 32) {
+        || !Number.isSafeInteger(end) || end <= 0 || end > CHAIN_LIMIT || bases.length >= 32) {
         throw new Error('Codex 历史引用无效或超过链长上限')
       }
       const file = await this.findRollout(root, id, signal)
@@ -449,11 +449,10 @@ export class NativeHistoryReader {
       const {info, size: logicalSize, close} = await openHistoryFile(path)
       await close()
       const end = part.end ?? logicalSize
-      if (!info.isFile() || end > logicalSize) throw new Error('原生日志已截断或无法读取')
+      if (!info.isFile() || !Number.isSafeInteger(end) || end < 0 || end > logicalSize) throw new Error('原生日志已截断或无法读取')
       const identity = `${info.dev}:${info.ino}`
       spans.push({ file: path, start: size, size: end, identity, stamp: stampOf(info) })
       size += end
-      if (end > LOG_LIMIT) throw new Error('单个历史分段超过 256 MiB')
       if (size > CHAIN_LIMIT) throw new Error('原生历史引用链总大小超过 1 GiB')
     }
     const identity = spans.length === 1 ? spans[0]!.identity : digest(JSON.stringify(spans.map(part => [part.file, part.start, part.identity])))
