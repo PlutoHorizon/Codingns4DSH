@@ -5,7 +5,7 @@ import {join} from 'node:path'
 import {tmpdir} from 'node:os'
 import {NativeHistoryReader} from '../data/build/dist/host/cli-adapters/native-history-reader.js'
 import {formatExecutionFailure} from '../data/build/dist/host/cli-adapters/dsh-message-projector.js'
-import {CodexFileCitationNormalizer} from '../data/build/dist/host/cli-adapters/codex-file-citations.js'
+import {CodexFileCitationNormalizer,renderCodexReply} from '../data/build/dist/host/cli-adapters/codex-file-citations.js'
 import {planInterruptedCodexSync} from '../data/build/dist/host/cli-adapters/history-recovery.js'
 const lines=items=>items.map(v=>JSON.stringify({timestamp:'2026-01-02T00:00:00Z',...v})+'\n').join('')
 const msg=text=>({type:'response_item',payload:{role:'user',type:'message',content:text}})
@@ -165,11 +165,24 @@ test('failed goal with an exact native 502 terminal recovers without replay, inc
 
 function renderReply(text) {
  const normalizer=new CodexFileCitationNormalizer()
- const chunks=[...normalizer.push({type:'text-delta',text}),...normalizer.flush()]
+ const chunks=[]
+ for(const char of text)chunks.push(...normalizer.push({type:'text-delta',text:char}))
+ chunks.push(...normalizer.flush())
  return chunks.map(chunk=>chunk.text).join('')
 }
 
-for (const mode of ['citation','citation-later','citation-path','citation-body','citation-terminal',
+test('recovery matches streamed links without sharing state between replies',()=>{
+ const partial=':codex-file-citation{path="C:/docs/a.pdf"'
+ const tail=' purpose="output"}'
+ for(const text of [partial,tail,partial+tail,'[file](src/a.ts:12)',':codex-file-cita','plain']) {
+   assert.equal(renderCodexReply(text),renderReply(text))
+ }
+ assert.equal(renderCodexReply(partial),partial)
+ assert.equal(renderCodexReply(tail),tail)
+ assert.notEqual(renderCodexReply(partial+tail),partial+tail)
+})
+
+for (const mode of ['citation-extra','citation-missing','citation-raw','citation','citation-later','citation-path','citation-body','citation-terminal',
   'ok','later','prefix','identity','input','commentary','final','task','thread','no-result',
   'unknown-command','late-end','missing-end','open-tool','different-compact','partial']) {
  test('completed live checkpoint '+mode,async t=>{
@@ -198,7 +211,7 @@ for (const mode of ['citation','citation-later','citation-path','citation-body',
     {type:'turn/start',time,data:{turn:77}},
     {type:'user/message',data:{source:{kind:'user'},content:[{type:'text',text:'continue'}]}},
     assistant(renderReply(progress)),call,result,call,...(mode==='no-result'?[]:[result]),
-    {type:'compaction/end'},assistant(shown),
+    {type:'compaction/end'},assistant(mode==='citation-raw'?final:shown),
     {type:'turn/end',time:time+(mode==='late-end'?5500:35),data:{turn:77,reason:{kind:'completed'}}},
     {type:'session/end-seed'}
   ]
@@ -209,7 +222,8 @@ for (const mode of ['citation','citation-later','citation-path','citation-body',
   const native=[
     {type:'event_msg',payload:{type:'thread_settings_applied',thread_id:mode==='thread'?'other':'test'}},
     marker('task_started'),message('user',mode==='input'?'other':'continue'),
-    message('assistant',mode==='commentary'?'changed':progress),
+    ...(mode==='citation-missing'?[]:[message('assistant',mode==='commentary'?'changed':progress)]),
+    ...(mode==='citation-extra'?[message('assistant',progress)]:[]),
     {type:'response_item',payload:{type:'custom_tool_call',call_id:'call'}},
     {type:'event_msg',payload:{type:'item_completed',turn_id:'one',item:{type:'CommandExecution',id:mode==='unknown-command'?'other':'command'}}},
     ...(mode==='open-tool'?[]:[{type:'response_item',payload:{type:'custom_tool_call_output',call_id:'call'}}]),
@@ -221,7 +235,7 @@ for (const mode of ['citation','citation-later','citation-path','citation-body',
   const later=mode==='later'||mode==='citation-later'
   if(later)await appendFile(file,lines([marker('task_started'),msg('next question')]))
   const run=async()=>planInterruptedCodexSync(reader,source,source,await reader.snapshot(source),saved,session,new Map(),new Map(),new AbortController().signal)
-  if(!['ok','later','citation','citation-later'].includes(mode)){await assert.rejects(run(),/未能确认/);return}
+  if(!['ok','later','citation','citation-later','citation-raw'].includes(mode)){await assert.rejects(run(),/未能确认/);return}
   const {page,live}=await run()
   assert.equal(live,true)
   assert.deepEqual(page.messages,[])

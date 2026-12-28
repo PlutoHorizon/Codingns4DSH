@@ -6,6 +6,22 @@ const CITATION_PREFIX = ':codex-file-citation{'
 const FILE_LINK_URI_SCHEMES = new Set(['about', 'blob', 'data', 'file', 'ftp', 'http', 'https', 'mailto', 'ssh', 'tel', 'urn', 'vscode', 'ws', 'wss'])
 type TextDelta = Extract<CodingNsAgentEvent, { readonly type: 'text-delta' }>
 
+// Both streaming stages must agree about which events leave a text item open.
+function preservesTextItem(chunk: CodingNsAgentEvent): boolean {
+  return chunk.type === 'usage' || chunk.type === 'reasoning-delta' || chunk.type === 'reasoning-snapshot'
+    || chunk.type === 'goal-update' || chunk.type === 'plan-update'
+}
+
+// Replay exactly one item through the live driver pipeline, including pending tails.
+export function renderCodexReply(text: string): string {
+  const stream = new CodexFileCitationNormalizer()
+  let result = ''
+  for (const batch of [stream.push({ type: 'text-delta', text }), stream.flush()]) {
+    for (const chunk of batch) if (chunk.type === 'text-delta') result += chunk.text
+  }
+  return result
+}
+
 /** Codex 引用按正文 item 暂存，不能将半条指令提前追加到 DSH 的增量日志。 */
 export class CodexFileCitationNormalizer {
   private readonly markdown = new MarkdownFileLinkNormalizer()
@@ -24,8 +40,7 @@ export class CodexFileCitationNormalizer {
   private *pushCitation(chunk: CodingNsAgentEvent): Generator<CodingNsAgentEvent> {
     if (chunk.type !== 'text-delta') {
       // 用量和推理可以穿插在正文 delta 之间，不代表正文 item 已经结束。
-      if (chunk.type !== 'usage' && chunk.type !== 'reasoning-delta' && chunk.type !== 'reasoning-snapshot'
-        && chunk.type !== 'goal-update' && chunk.type !== 'plan-update') yield* this.flushCitations()
+      if (!preservesTextItem(chunk)) yield* this.flushCitations()
       yield chunk
       return
     }
@@ -71,8 +86,7 @@ class MarkdownFileLinkNormalizer {
 
   *push(chunk: CodingNsAgentEvent): Generator<CodingNsAgentEvent> {
     if (chunk.type !== 'text-delta') {
-      if (chunk.type !== 'usage' && chunk.type !== 'reasoning-delta' && chunk.type !== 'reasoning-snapshot'
-        && chunk.type !== 'goal-update' && chunk.type !== 'plan-update') yield* this.flush()
+      if (!preservesTextItem(chunk)) yield* this.flush()
       yield chunk
       return
     }
