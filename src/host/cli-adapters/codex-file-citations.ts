@@ -12,39 +12,86 @@ function preservesTextItem(chunk: CodingNsAgentEvent): boolean {
     || chunk.type === 'goal-update' || chunk.type === 'plan-update'
 }
 
-// Replay exactly one item through the live driver pipeline, including pending tails.
-export function renderCodexReply(text: string): string {
-  const stream = new CodexFileCitationNormalizer()
+// Charge only mismatched native replies, never live streaming or raw matches.
+// The Markdown AST costs much more than its source, especially for lists and links.
+export class CodexReplyBudget {
+  private remainingInput = 1024 * 1024
+  private remainingMarkdown = 256 * 1024
+
+  chargeInput(text: string): void {
+    const bytes = Buffer.byteLength(text)
+    if (bytes > 256 * 1024 || bytes > this.remainingInput) throw budgetError()
+    this.remainingInput -= bytes
+  }
+
+  chargeMarkdown(text: string): void {
+    const limit = Math.min(64 * 1024, this.remainingMarkdown)
+    let cost = Buffer.byteLength(text)
+    if (cost > limit) throw budgetError()
+    // Count before parsing, with no array of matches. Include generated links.
+    for (const _ of text.matchAll(/[\r\n[\]()<>*_~`#|&!\\]/gu)) {
+      cost += 32
+      if (cost > limit) throw budgetError()
+    }
+    this.remainingMarkdown -= cost
+  }
+}
+
+function budgetError() {
+  return new Error('已完成回合的文件引用核对超出解析预算，已保留同步位置')
+}
+
+function renderItem(stage: FileCitationExpander | MarkdownFileLinkNormalizer, text: string): string {
   let result = ''
-  for (const batch of [stream.push({ type: 'text-delta', text }), stream.flush()]) {
+  for (const batch of [stage.push({ type: 'text-delta', text }), stage.flush()]) {
     for (const chunk of batch) if (chunk.type === 'text-delta') result += chunk.text
   }
   return result
 }
 
-/** Codex 引用按正文 item 暂存，不能将半条指令提前追加到 DSH 的增量日志。 */
+function mayHaveLineTarget(text: string): boolean {
+  return text.includes('](') && /:[1-9]\d*(?:-[1-9]\d*)?(?=[)>\s])/u.test(text)
+}
+
+// Replay one complete item using the same stages as the driver. Only explicit
+// Markdown links ending in a line number can be changed by fileLineTarget.
+export function renderCodexReply(text: string, budget = new CodexReplyBudget()): string {
+  const citations = text.includes(CITATION_PREFIX)
+  if (!citations && !mayHaveLineTarget(text)) return text
+  budget.chargeInput(text)
+  const expanded = citations ? renderItem(new FileCitationExpander(), text) : text
+  if (citations && !mayHaveLineTarget(expanded)) return expanded
+  budget.chargeMarkdown(expanded)
+  return renderItem(new MarkdownFileLinkNormalizer(), expanded)
+}
+
 export class CodexFileCitationNormalizer {
-  private readonly markdown = new MarkdownFileLinkNormalizer()
+  private readonly citations = new FileCitationExpander()
+  private readonly markdown = new MarkdownFileLinkNormalizer();
+
+  *push(chunk: CodingNsAgentEvent): Generator<CodingNsAgentEvent> {
+    for (const citation of this.citations.push(chunk)) yield* this.markdown.push(citation)
+  }
+
+  *flush(): Generator<CodingNsAgentEvent> {
+    for (const citation of this.citations.flush()) yield* this.markdown.push(citation)
+    yield* this.markdown.flush()
+  }
+}
+
+/** Codex 引用按正文 item 暂存，不能将半条指令提前追加到 DSH 的增量日志。 */
+class FileCitationExpander {
   private pending = ''
   private message: TextDelta | undefined
 
   *push(chunk: CodingNsAgentEvent): Generator<CodingNsAgentEvent> {
-    for (const citation of this.pushCitation(chunk)) yield* this.markdown.push(citation)
-  }
-
-  *flush(): Generator<CodingNsAgentEvent> {
-    for (const citation of this.flushCitations()) yield* this.markdown.push(citation)
-    yield* this.markdown.flush()
-  }
-
-  private *pushCitation(chunk: CodingNsAgentEvent): Generator<CodingNsAgentEvent> {
     if (chunk.type !== 'text-delta') {
       // 用量和推理可以穿插在正文 delta 之间，不代表正文 item 已经结束。
-      if (!preservesTextItem(chunk)) yield* this.flushCitations()
+      if (!preservesTextItem(chunk)) yield* this.flush()
       yield chunk
       return
     }
-    if (this.message?.messageId !== chunk.messageId) yield* this.flushCitations()
+    if (this.message?.messageId !== chunk.messageId) yield* this.flush()
     this.message = chunk
     this.pending += chunk.text
     let text = ''
@@ -70,7 +117,7 @@ export class CodexFileCitationNormalizer {
   }
 
   /** 消息、工具、step 和终态边界原样结算未闭合指令，保留所属 messageId。 */
-  private *flushCitations(): Generator<CodingNsAgentEvent> {
+  *flush(): Generator<CodingNsAgentEvent> {
     const text = this.pending
     this.pending = ''
     if (text !== '' && this.message !== undefined) yield { ...this.message, text }

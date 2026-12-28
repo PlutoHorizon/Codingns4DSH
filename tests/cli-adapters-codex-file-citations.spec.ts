@@ -3,7 +3,7 @@ import test from 'node:test'
 import { PassThrough } from 'node:stream'
 import { fromMarkdown } from 'mdast-util-from-markdown'
 import { CodexAppServerDriver } from '../data/build/dist/host/cli-adapters/codex-driver.js'
-import { CodexFileCitationNormalizer } from '../data/build/dist/host/cli-adapters/codex-file-citations.js'
+import { CodexFileCitationNormalizer, CodexReplyBudget, renderCodexReply } from '../data/build/dist/host/cli-adapters/codex-file-citations.js'
 import type { CodingNsAgentEvent } from '../src/shared/contracts/cli-adapter.js'
 
 interface Notification {
@@ -72,6 +72,52 @@ function links(text: string) {
   for (const node of fromMarkdown(text).children) visit(node)
   return result
 }
+
+test('历史恢复对普通列表和无行号链接跳过解析，引用转换仍与驱动一致', async () => {
+  const list = '- entry\n'.repeat(5000)
+  const links = '[report](docs/a.pdf)\n'.repeat(5000)
+  assert.equal(renderCodexReply(list), list)
+  assert.equal(renderCodexReply(links), links)
+  const citation = ':codex-file-citation{path="docs/报告 (1).pdf" purpose="output"}'
+  const shown = body(await collect([delta(citation)], false))
+  assert.notEqual(shown, citation)
+  assert.equal(renderCodexReply(list + citation), list + shown)
+})
+
+test('历史恢复复用分片驱动的路径、行号与 Markdown 代码边界', async () => {
+  const text = [
+    '参考 :codex-file-citation{path="C:/资料/报告#1.md" purpose="source" line_start=6}',
+    '[source](<docs/my file.md:12-16> "说明") [code](src/main.ts:5)',
+    '`[inside](src/ignored.ts:2)` [URL](https://example.test:80)',
+    '~~~\n[ignored](app.ts:1)\n~~~',
+  ].join('\n')
+  for (const segmented of [false, true]) {
+    const projected = body(await collect([...text].map(c => delta(c)), segmented))
+    assert.ok(projected.includes('my file.md#L12-L16'))
+    assert.ok(projected.includes('ignored.ts:2'))
+    assert.equal(renderCodexReply(text), projected)
+  }
+})
+
+test('恢复在 Markdown 建树前限制单条 UTF-8 字节和密集语法', () => {
+  for (const text of [
+    '字'.repeat(90_000) + ':codex-file-citation{path="a" purpose="source"}',
+    '字'.repeat(23_000) + '[x](a.ts:1)',
+    '[x](a.ts:1)'.repeat(600),
+    '- [file](src/a.ts:12)\n'.repeat(5000),
+  ]) assert.throws(() => renderCodexReply(text), /超出解析预算.*保留同步位置/)
+})
+
+test('核对预算由同一回合的不同回复共享，不跨会话或重试', () => {
+  const input = 'x'.repeat(220_000) + ':codex-file-citation{path="a" purpose="source"}'
+  const markdown = 'x'.repeat(55_000) + '[x](a.ts:1)'
+  for (const text of [input, markdown]) {
+    const budget = new CodexReplyBudget()
+    for (let i = 0; i < 4; i++) assert.notEqual(renderCodexReply(text, budget), text)
+    assert.throws(() => renderCodexReply(text, budget), /超出解析预算/)
+    assert.notEqual(renderCodexReply(text, new CodexReplyBudget()), text)
+  }
+})
 
 test('Codex 正文立即输出确定的前缀，链接在闭合后输出而无需等待 finish', () => {
   const normalizer = new CodexFileCitationNormalizer()

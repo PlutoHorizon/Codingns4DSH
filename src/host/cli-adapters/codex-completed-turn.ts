@@ -1,4 +1,4 @@
-import { renderCodexReply } from './codex-file-citations.js'
+import { CodexReplyBudget, renderCodexReply } from './codex-file-citations.js'
 import type { HistorySession } from './history-native-projection.js'
 import {
   digest, readLines, sameHistoryLayout,
@@ -88,6 +88,7 @@ function completedTurn(session: HistorySession): CompletedTurn | undefined {
 // DSH may store a rendered reply. The terminal event must still match the
 // original native item, even if two different items would render identically.
 class ReplyVerifier {
+  private readonly budget = new CodexReplyBudget()
   private index = 0
   private lastNative?: string
 
@@ -97,7 +98,7 @@ class ReplyVerifier {
     const expected = this.expected[this.index]
     if (expected === undefined) return false
     const native = digest(text.trim())
-    if (native !== expected && digest(renderCodexReply(text).trim()) !== expected) return false
+    if (native !== expected && digest(renderCodexReply(text, this.budget).trim()) !== expected) return false
     this.lastNative = native
     this.index++
     return true

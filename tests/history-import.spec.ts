@@ -684,3 +684,81 @@ test('Codex reads header and incremental messages beyond 256 MiB without reading
     assert.equal((await f.reader.page(source,page.offset)).messages.length,0)
   } finally {await rm(f.root,{recursive:true,force:true})}
 })
+
+for (const scenario of ['rendered', 'dense', 'exact', 'cumulative']) {
+  test('Codex completed recovery preserves the ledger and never replays history / ' + scenario, async t => {
+    const f = await fixture()
+    let db: import('node:sqlite').DatabaseSync | undefined
+    let service: HistoryImportService | undefined
+    t.after(async () => {
+      db?.close()
+      service?.close()
+      await rm(f.root, { recursive: true, force: true })
+    })
+    const file = join(f.root, 'sessions', '2026', 'checkpoint.jsonl')
+    const target = 'checkpoint-session'
+    const timestamp = '2026-01-02T00:00:00Z'
+    const time = Date.parse(timestamp)
+    const message = (role: string, text: string) => ({
+      type: 'response_item', payload: { type: 'message', role, content: [{ type: role === 'user' ? 'input_text' : 'output_text', text }] },
+    })
+    const lines = (rows: object[]) => rows.map(row => JSON.stringify({ timestamp, ...row }) + '\n').join('')
+    await writeFile(file, lines([{ type: 'session_meta', payload: { id: 'checkpoint', cwd: f.root } }, message('user', 'previous')]))
+    const stored = createSession(target as never)
+    let session: unknown = stored
+    let binding: unknown = { adapterId: 'dsh' }
+    const registry = {
+      providerHistoryOwner: () => undefined, getSession: () => binding,
+      setSession: (_id: string, value: unknown) => { binding = value },
+      flushSessionBindings: async () => {}, withHistoryImport: async (_id: string, job: () => Promise<unknown>) => job(),
+    }
+    const native = {
+      get: () => session, ensure: async (id: string) => id, formatVersion: () => 4, flush: async () => {},
+      maintainHistory: async (_id: string, job: () => Promise<unknown>) => job(),
+    }
+    const dir = join(f.root, 'state')
+    const make = () => new HistoryImportService(native as never, registry as never, f.reader, dir)
+    service = make()
+    const { key } = (await service.discover('codex')).sessions[0]!
+    assert.equal((await service.sync(key, target)).imported, 1)
+    await service.beforeTurn(target)
+    service.close() // crash after claiming the turn, before storing its cursor
+    const dense = '[x](a.ts:1)'.repeat(5000)
+    const replies = scenario === 'cumulative' ? Array(5).fill('x'.repeat(55_000) + '[x](a.ts:1)')
+      : [scenario === 'rendered' ? '[x](a.ts:1)' : dense]
+    const events = [
+      ...Array.from({ length: stored.seq }, (_, i) => stored.eventAt(i as never)),
+      { type: 'turn/start', time, data: { turn: 2 } },
+      { type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'continue' }] } },
+      ...replies.map(text => ({ type: 'assistant/message', data: { turn: 2, message: { content: [
+        { type: 'text', text: scenario === 'exact' ? text : text.replaceAll('a.ts:1', 'a.ts#L1') },
+      ] } } })),
+      { type: 'turn/end', time: time + 50, data: { turn: 2, reason: { kind: 'completed' } } },
+    ]
+    session = { seq: events.length, eventAt: (i: number) => events[i], append: () => assert.fail('history replayed') }
+    await appendFile(file, lines([
+      { type: 'event_msg', payload: { type: 'task_started', turn_id: 't' } },
+      message('user', 'continue'), ...replies.map(text => message('assistant', text)),
+      { type: 'event_msg', payload: { type: 'task_complete', turn_id: 't', last_agent_message: replies.at(-1) } },
+    ]))
+    const { DatabaseSync } = await import('node:sqlite')
+    db = new DatabaseSync(join(dir, 'index.sqlite'), { readOnly: true })
+    const ledger = () => db!.prepare('SELECT * FROM sources WHERE key=?').get(key)!
+    const messages = () => db!.prepare('SELECT * FROM messages').all()
+    const before = ledger(), original = messages()
+    assert.equal(before.dirty, 1)
+    service = make()
+    if (scenario === 'dense' || scenario === 'cumulative') {
+      await assert.rejects(service.preparePrompt(target), /超出解析预算/)
+      await assert.rejects(service.sync(key, target), /超出解析预算/)
+      assert.deepEqual(ledger(), before)
+    } else {
+      await service.preparePrompt(target)
+      assert.equal(ledger().dirty, 0)
+      assert.equal(ledger().bytes, before.bytes)
+      assert.ok(Number(ledger().offset) > Number(before.offset))
+      assert.equal((await service.sync(key, target)).imported, 0)
+    }
+    assert.deepEqual(messages(), original)
+  })
+}

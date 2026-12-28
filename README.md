@@ -2,7 +2,7 @@
 
 # DSH More Agents
 
-**[history.28 · DSH 0.3.0-rc.5](docs/history-28.md)** — Build this fork from source. The npm commands below install upstream releases.
+**[history.29 · DSH 0.3.0-rc.5](docs/history-29.md)** — Build this fork from source. The npm commands below install upstream releases.
 
 **Use Claude Code, Codex, Cursor, Gemini, Kimi and more in DSH: 17+ coding agents, with remote control from your phone.**
 
