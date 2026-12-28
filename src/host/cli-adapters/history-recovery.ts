@@ -1,5 +1,6 @@
 import { isHistoryContext } from '../../shared/contracts/history-display.js'
 import type { HistoryMessage } from '../../shared/contracts/history-import.js'
+import { CodexFileCitationNormalizer } from './codex-file-citations.js'
 import { formatExecutionFailure } from './dsh-message-projector.js'
 import { historyMessageId, type HistorySession } from './history-native-projection.js'
 import { decodeRecord, digest, readLines, sameHistoryLayout, type HistoryHashCursor, type HistoryPage, type HistorySnapshot, type NativeHistoryReader, type Transcript } from './native-history-reader.js'
@@ -402,6 +403,14 @@ function completedTurn(session: HistorySession) {
   }
 }
 
+// DSH persists the driver's Markdown projection. Replay one native item at a
+// time so a partial citation cannot cross a message boundary.
+function renderedReplyDigest(text: string): string {
+  const normalizer = new CodexFileCitationNormalizer()
+  const chunks = [...normalizer.push({ type: 'text-delta', text }), ...normalizer.flush()]
+  return digest(chunks.map(chunk => chunk.type === 'text-delta' ? chunk.text : '').join('').trim())
+}
+
 async function completedBoundary(
   source: Transcript, snapshot: HistorySnapshot, offset: number,
   turn: NonNullable<ReturnType<typeof completedTurn>>, signal: AbortSignal,
@@ -409,6 +418,7 @@ async function completedBoundary(
   const head = snapshot.spans.at(-1)
   if (!head || offset < head.start || offset >= snapshot.size) return
   let at = offset - head.start, user = false, replies = 0, compacted = 0
+  let lastNativeReply: string | undefined
   let id: string | undefined
   const pending = new Set<string>()
   const commands = new Set([...turn.calls].map(call => call.replace(/^codingns-history-\d+-\d+-/, '')))
@@ -435,7 +445,7 @@ async function completedBoundary(
         if (p.type !== 'task_complete') continue
         if (!user || p.turn_id !== id || p.error || Math.abs(time - turn.end) > 2000
           || pending.size || replies !== turn.replies.length || compacted !== turn.compacted
-          || typeof p.last_agent_message !== 'string' || digest(p.last_agent_message.trim()) !== turn.replies.at(-1)) return
+          || typeof p.last_agent_message !== 'string' || digest(p.last_agent_message.trim()) !== lastNativeReply) return
         // Anything appended by a later client belongs to the ordinary sync loop.
         return head.start + end
       }
@@ -458,8 +468,13 @@ async function completedBoundary(
       if (p.role === 'user') {
         if (user || part.type !== 'input_text' || part.text.trim() !== turn.prompt) return
         user = true
-      } else if (!user || p.role !== 'assistant' || part.type !== 'output_text'
-        || digest(part.text.trim()) !== turn.replies[replies++]) return
+      } else {
+        if (!user || p.role !== 'assistant' || part.type !== 'output_text') return
+        // Keep task_complete tied to the raw response, even when DSH rendered a link.
+        lastNativeReply = digest(part.text.trim())
+        const expected = turn.replies[replies++]
+        if (!expected || (lastNativeReply !== expected && renderedReplyDigest(part.text) !== expected)) return
+      }
     }
     at = raw.offset
   }
