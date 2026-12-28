@@ -2,7 +2,7 @@
 
 # DSH More Agents
 
-**[history.29 · DSH 0.3.0-rc.5](docs/history-29.md)** — 从本分支源码构建。下方 npm 安装命令对应上游版本。
+**[history.30 · DSH 0.4.0-rc.1](docs/history-30.md)** — 从本分支源码构建。下方 npm 安装命令对应上游版本。
 
 **在 DSH 里直接用 Claude Code、Codex、Cursor、Gemini、Kimi 等 17+ 个编程 Agent，还能用手机远程操控。**
 
@@ -171,7 +171,7 @@ dsh web
 ## 快速开始
 
 ### 环境要求
-- **DSH**：`>=0.3.0-rc.1`（已验证 `0.4.0-alpha.1`）
+- **DSH**：`>=0.3.0-rc.1`（已验证 `0.4.0-rc.1`）
 - **运行环境**：Node.js `>=24.9`、`pnpm`
 - **可选依赖**：`tmux`（macOS/Linux 持久终端）、Docker（本机运行云电脑）
 
@@ -182,7 +182,7 @@ dsh plugin --profile web add @jingyi0605/dsh-more-agents
 dsh web
 ```
 
-> 如需锁定指定版本，可写 `@jingyi0605/dsh-more-agents@0.4.0-beta.1`。已有 DSH 实例安装或升级后请重启。
+> 如需锁定指定版本，可写 `@jingyi0605/dsh-more-agents@0.4.0-beta.2-history.30`。已有 DSH 实例安装或升级后请重启。
 
 ### 2. 可选：使用独立 Profile
 
@@ -256,7 +256,7 @@ GitHub 仓库已改名为 `jingyi0605/dsh-more-agents`，旧链接会自动跳�
 <details>
 <summary><b>版本兼容性、验收说明与常见故障排查</b></summary>
 
-- **当前版本**：`@jingyi0605/dsh-more-agents@0.4.0-beta.1`（最低支持 DSH `>=0.3.0-rc.1`，临时 Stage0 已验证 `0.3.0-rc.5` 与 `0.4.0-alpha.1`，更高版本仅告警不阻止运行；详见 [临时 Stage0 验收记录](docs/开发记录/20261122-DSH-0.2.3临时Stage0验收.md)）。
+- **当前版本**：`@jingyi0605/dsh-more-agents@0.4.0-beta.2-history.30`（最低支持 DSH `>=0.3.0-rc.1`，临时 Stage0 已验证 `0.3.0-rc.5` 与 `0.4.0-rc.1`，更高版本仅告警不阻止运行；详见 [临时 Stage0 验收记录](docs/开发记录/20261122-DSH-0.2.3临时Stage0验收.md)）。
 - **安装失败**：确认 DSH、Node.js（`>=24.9`）和 pnpm 版本符合要求；独立 Profile 需从 `web` 模板创建。
 - **检测不到 Agent**：确认 Agent 已安装登录，且启动 DSH 的环境能找到对应命令。
 - **终端未持久化**：启用「终端强化」并重启 DSH；macOS/Linux 需安装 `tmux`。

@@ -2,7 +2,7 @@
 
 # DSH More Agents
 
-**[history.29 · DSH 0.3.0-rc.5](docs/history-29.md)** — Build this fork from source. The npm commands below install upstream releases.
+**[history.30 · DSH 0.4.0-rc.1](docs/history-30.md)** — Build this fork from source. The npm commands below install upstream releases.
 
 **Use Claude Code, Codex, Cursor, Gemini, Kimi and more in DSH: 17+ coding agents, with remote control from your phone.**
 
@@ -171,7 +171,7 @@ The host and the active preset decide which `schedule_*` tools are available. De
 ## Quick Start
 
 ### Requirements
-- **DSH**: `>=0.3.0-rc.1` (verified on `0.4.0-alpha.1`)
+- **DSH**: `>=0.3.0-rc.1` (verified on `0.4.0-rc.1`)
 - **Runtime**: Node.js `>=24.9`, `pnpm`
 - **Optional**: `tmux` (persistent terminals on macOS/Linux), Docker (local Cloud Computer)
 
@@ -182,7 +182,7 @@ dsh plugin --profile web add @jingyi0605/dsh-more-agents
 dsh web
 ```
 
-To pin a specific release, use `@jingyi0605/dsh-more-agents@0.4.0-beta.1`. Restart any DSH instance that is already running after you install or upgrade.
+To pin a specific release, use `@jingyi0605/dsh-more-agents@0.4.0-beta.2-history.30`. Restart any DSH instance that is already running after you install or upgrade.
 
 ### 2. Optional: Install into a Dedicated Profile
 
@@ -256,7 +256,7 @@ Core features are on by default. Turn the rest on individually in **Settings →
 <details>
 <summary><b>Compatibility, Release Verification & Troubleshooting</b></summary>
 
-- **Current release**: `@jingyi0605/dsh-more-agents@0.4.0-beta.1` (DSH `>=0.3.0-rc.1`; verified on `0.3.0-rc.5` and `0.4.0-alpha.1` in isolated macOS Stage0 profiles; newer DSH versions warn without blocking. See [Stage0 verification notes](docs/开发记录/20261122-DSH-0.2.3临时Stage0验收.md)).
+- **Current release**: `@jingyi0605/dsh-more-agents@0.4.0-beta.2-history.30` (DSH `>=0.3.0-rc.1`; verified on `0.3.0-rc.5` and `0.4.0-rc.1` in isolated macOS Stage0 profiles; newer DSH versions warn without blocking. See [Stage0 verification notes](docs/开发记录/20261122-DSH-0.2.3临时Stage0验收.md)).
 - **Installation fails**: Check DSH, Node.js (`>=24.9`), and pnpm versions; create separate profiles from the `web` template.
 - **Agent not detected**: Ensure the agent CLI is installed, signed in, and on `PATH` for the DSH Host process.
 - **Terminal not persistent**: Enable *Terminal enhancement*, install `tmux` (macOS/Linux), and restart DSH.

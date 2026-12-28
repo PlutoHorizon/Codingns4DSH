@@ -7,6 +7,7 @@ export interface HistoryCandidate {
   cwd: string
   originalCwd?: string
   projectName?: string
+  workspaceRoots?: string[]
   title: string
   modifiedAt: number
   unavailable?: string

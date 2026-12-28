@@ -71,7 +71,7 @@ test('durable import deduplicates, syncs increments, rejects rewrites and binds 
  }finally{service?.close();await rm(f.root,{recursive:true,force:true})}
 })
 
-for (const version of ['0.3.0-rc.1','0.3.0-rc.2','0.3.0-rc.3','0.3.0-rc.4','0.3.0-rc.5']) test('maintenance reconciles cached turns on '+version,async()=>{
+for (const version of ['0.3.0-rc.1','0.3.0-rc.2','0.3.0-rc.3','0.3.0-rc.4','0.3.0-rc.5', '0.4.0-rc.1']) test('maintenance reconciles cached turns on '+version,async()=>{
  const {maintainNativeHistory}=await import('../data/build/dist/host/cli-adapters/history-maintenance.js')
  const session=createSession('maintenance-test' as never)
  const agent={session,phase:{kind:'idle',lastTurn:0},async runMaintenance<T>(job:(signal:AbortSignal)=>Promise<T>){const reserved={kind:'maintenance',lastTurn:this.phase.lastTurn};this.phase=reserved;try{return await job(new AbortController().signal)}finally{this.phase={kind:'idle',lastTurn:reserved.lastTurn}}}}
@@ -495,6 +495,11 @@ test('Codex 项目迁移后刷新未绑定缓存，导入前复核，已绑定�
   const paths:string[]=[]
   const workspacePaths:string[]=[]
   const native = {
+    searchHistory:async(query:string,ids:string[])=>{
+      assert.equal(query,'keyword')
+      assert.equal(ids.length,1)
+      return [...ids,...ids,'other-private-session']
+    },
     ensureHistoryWorkspace:async(cwd:string)=>{workspacePaths.push(cwd)},
     ensure:async(target:string,cwd:string)=>{assert.deepEqual(workspacePaths,[current]);paths.push(cwd);return target},get:()=>session,
     formatVersion:()=>4,maintainHistory:async(_:string,job:any)=>job(),flush:async()=>{},
@@ -524,7 +529,19 @@ test('Codex 项目迁移后刷新未绑定缓存，导入前复核，已绑定�
     await rm(old,{recursive:true})
     const moved=await scan()
     assert.equal(moved.cwd,current);assert.equal(moved.originalCwd,old);assert.equal(moved.key,first.key)
+    db.exec('ALTER TABLE project_roots ADD COLUMN position INTEGER DEFAULT 0')
+    db.prepare("INSERT INTO project_roots VALUES('new',?,1)").run(root)
+    await assert.rejects(service.sync(moved.key,undefined),/刷新列表/)
+    const multi=await scan()
+    assert.deepEqual(multi.workspaceRoots,[current,root])
+    await assert.rejects(service.sync(multi.key,undefined),/刷新列表/)
+    await assert.rejects(service.sync(multi.key,undefined,undefined,{},[current,old]),/刷新列表/)
+    assert.deepEqual(workspacePaths,[])
+    db.exec('DELETE FROM project_roots WHERE position=1')
+    assert.equal((await scan()).workspaceRoots,undefined)
     const imported=await service.sync(moved.key,undefined)
+    assert.deepEqual(await service.search(' keyword '),[imported.sessionId])
+    assert.deepEqual(await service.search(' '),[])
     assert.equal(imported.imported,1)
     assert.notEqual(imported.sessionId.replace(/^session-/,'').replaceAll('-',''),first.key.slice(0,32))
     db.prepare('UPDATE project_roots SET path=?').run(old)
@@ -762,3 +779,47 @@ for (const scenario of ['rendered', 'dense', 'exact', 'cumulative']) {
     assert.deepEqual(messages(), original)
   })
 }
+
+test('multi-root routes preserve native cwd and reject ambiguous moves',async()=>{
+  const {projectRoute}=await import('../data/build/dist/host/cli-adapters/history-projects.js')
+  const paths=[join(tmpdir(),'a'),join(tmpdir(),'b')]
+  const project={paths,ordered:true,name:'pair'}
+  assert.deepEqual(projectRoute(paths[1],project).workspaceRoots,[paths[1],paths[0]])
+  assert.deepEqual(projectRoute(tmpdir(),project).workspaceRoots,paths)
+  assert.throws(()=>projectRoute(tmpdir(),{...project,ordered:false}))
+  assert.throws(()=>projectRoute(tmpdir(),{...project,paths:[...paths,'relative']}))
+  assert.throws(()=>projectRoute(tmpdir(),{...project,paths:[...paths,...paths]}))
+  const {historyWorkspaces}=await import('../data/build/dist/client/history-workspaces.js')
+  const row={cwd:paths[0],title:'test',providerSessionId:'native',key:'1',agent:'codex',modifiedAt:1}
+  const rows=[row,{...row,key:'2',workspaceRoots:paths,targetSessionId:'matched'}]
+  assert.equal(historyWorkspaces(rows).length,2)
+  assert.equal(historyWorkspaces(rows,paths[1])[0].rows[0].key,'2')
+  assert.equal(historyWorkspaces(rows,'full text',new Set(['matched']))[0].rows[0].key,'2')
+})
+
+test('multi-root registration never expands a reused or concurrently created workspace',async()=>{
+  const {historyWorkspace}=await import('../data/build/dist/host/cli-adapters/history-workspace.js')
+  const {realpath}=await import('node:fs/promises')
+  const root=await realpath(await mkdtemp(join(tmpdir(),'roots-')))
+  try{
+    const a=join(root,'a'),b=join(root,'b')
+    await mkdir(a);await mkdir(b)
+    let writes=0,found=false,concurrent=false
+    const env={resources:[{kind:'dir',path:a}]}
+    const w={title:'existing',sessionIds:[],defaultEnvironmentId:'e',async setTitle(v){this.title=v}}
+    const registry={async create(_,title){if(!concurrent)w.title=title;found=true;return w},
+      async findByMainDirectory(){return found?[w]:[]},
+      environments:{require:()=>env,async setResources(_,resources){writes++;env.resources=resources}}}
+    await assert.rejects(historyWorkspace(registry,a,[a,b]))
+    concurrent=true
+    await assert.rejects(historyWorkspace(registry,a,[a,b],true))
+    await assert.rejects(historyWorkspace(registry,a,[a,b],true))
+    assert.equal(writes,0)
+    concurrent=found=false
+    assert.equal(await historyWorkspace(registry,a,[a,b],true),w)
+    assert.equal(await historyWorkspace(registry,a,[a,b]),w)
+    assert.equal(writes,1)
+    assert.equal(w.title,'a')
+    await assert.rejects(historyWorkspace(registry,a,[a,a],true))
+  }finally{await rm(root,{recursive:true,force:true})}
+})

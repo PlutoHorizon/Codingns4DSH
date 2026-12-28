@@ -1,3 +1,4 @@
+import {historyWorkspace, type HistoryRegistry} from './cli-adapters/history-workspace.js'
 import { externalTurnMessage, type CodingNsBackgroundTurn } from './cli-adapters/background-turn.js'
 import { assertHistoryHost, maintainNativeHistory } from './cli-adapters/history-maintenance.js'
 import { randomUUID } from 'node:crypto'
@@ -194,8 +195,9 @@ export interface CodingNsNativeSessionBridge {
   listRemote(signal?: AbortSignal): Promise<readonly unknown[]>
   /** 创建或采用一个 DSH 原生会话。 */
   ensure(sessionId: string, cwd?: string, allowCreate?: boolean): Promise<string | null>
-  ensureHistoryWorkspace?(cwd: string): Promise<void>
-  attachHistoryWorkspace?(sessionId: string, cwd: string): Promise<void>
+  searchHistory?(query:string, ids:string[], signal?:AbortSignal): Promise<string[]>
+  ensureHistoryWorkspace?(cwd: string, roots?: string[]): Promise<void>
+  attachHistoryWorkspace?(sessionId: string, cwd: string, roots?: string[]): Promise<void>
   /** 等待 DSH 原生持久化监听器完成当前会话的检查点。 */
   flush(sessionId: string): Promise<void>
   /**
@@ -763,13 +765,7 @@ export function createCodingNsNativeSessionBridge(ctx: Context, dshVersion?: str
     }
   }
 
-  // DSH canonicalizes the path and reuses an existing workspace, preserving its title.
-  async function historyWorkspace(cwd: string) {
-    const registry = ctx.get('workspaceRegistry') as {create(path:string):Promise<{attachSession(id:string):Promise<void>}>} | undefined
-    if (!registry?.create) throw new Error('DSH 工作区服务尚未就绪')
-    return registry.create(cwd)
-  }
-
+  const historyRegistry = () => ctx.get('workspaceRegistry') as HistoryRegistry | undefined
   return {
     get available() {
       return store !== undefined || controller !== undefined || currentWorkspaceController() !== undefined
@@ -832,9 +828,15 @@ export function createCodingNsNativeSessionBridge(ctx: Context, dshVersion?: str
       return this.list()
     },
     ensure: createSessionActivator(store, activationController),
-    async ensureHistoryWorkspace(cwd) { await historyWorkspace(cwd) },
-    async attachHistoryWorkspace(sessionId, cwd) {
-      const workspace = await historyWorkspace(cwd)
+    async searchHistory(query, includeSessionIds, signal) {
+      const search = ctx.get('sessionSearch') as {search(request:unknown,options:unknown):Promise<{items:{sessionId:string}[]}>} | undefined
+      if (!search) return []
+      const result = await search.search({query,includeSessionIds,limit:50},{signal})
+      return result.items.map(item=>item.sessionId)
+    },
+    async ensureHistoryWorkspace(cwd, roots) { await historyWorkspace(historyRegistry(),cwd,roots,true) },
+    async attachHistoryWorkspace(sessionId, cwd, roots) {
+      const workspace = await historyWorkspace(historyRegistry(),cwd,roots)
       await workspace.attachSession(sessionId)
     },
     async flush(sessionId) {

@@ -422,8 +422,9 @@ test('real DSH assembly accepts translated copies, enforces complete sections, a
   const f = fixture(); t.after(() => f.dispose())
   const ctx = new Context()
   const prompts = new SystemPrompt(ctx, {
-    includeHarnessIdentity: false,
-    includeRuntimeContext: true,
+    toolOrder: { get: () => undefined },
+    includeHarnessIdentity: { get: () => false },
+    includeRuntimeContext: { get: () => true },
     personaPrefix: { get: () => '' },
     personaSuffix: { get: () => '' },
   } as never)

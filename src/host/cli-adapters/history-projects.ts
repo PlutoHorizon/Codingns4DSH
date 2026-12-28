@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
-export interface HistoryProject { path: string; name: string }
+export interface HistoryProject { paths: string[]; name: string; ordered: boolean }
 
 /** Resolve only explicit local membership. A project name or a similar path is not an identity. */
 export function codexProjects(home: string, ids: string[]): Map<string, HistoryProject> {
@@ -15,7 +15,8 @@ export function codexProjects(home: string, ids: string[]): Map<string, HistoryP
     if (!tables.has('project_roots') || !tables.has('projects') || !tables.has('threads')) return result
     const hasProject = db.prepare('PRAGMA table_info(threads)').all().some(r => r.name === 'project_id')
     const direct = hasProject ? db.prepare('SELECT project_id FROM threads WHERE id=?') : undefined
-    const roots = db.prepare('SELECT p.name, r.path FROM projects p JOIN project_roots r ON p.id=r.project_id WHERE p.id=? LIMIT 2')
+    const ordered = db.prepare('PRAGMA table_info(project_roots)').all().some(r => r.name === 'position')
+    const roots = db.prepare(`SELECT p.name, r.path FROM projects p JOIN project_roots r ON p.id=r.project_id WHERE p.id=? ORDER BY ${ordered ? 'r.position,' : ''}r.path LIMIT 33`)
     const settings = join(home, '.codex-global-state.sqlite')
     const legacy = new Map<string, string>()
     // Codex Desktop migrated project IDs but may still store membership under the old ID.
@@ -40,11 +41,17 @@ export function codexProjects(home: string, ids: string[]): Map<string, HistoryP
       if (typeof project !== 'string') continue
       const paths = roots.all(project)
       const root = paths[0]
-      // Never choose an arbitrary folder from a multi-root project.
-      if (paths.length === 1 && root && typeof root.path === 'string' && isAbsolute(root.path)) {
-        result.set(id, {path:root.path, name:typeof root.name === 'string' ? root.name.trim() : ''})
-      }
+      if (root) result.set(id, {paths:paths.map(r=>typeof r.path === 'string' ? r.path : ''), ordered, name:typeof root.name === 'string' ? root.name.trim() : ''})
     }
     return result
   } finally { db.close() }
+}
+
+export function projectRoute(original: string, project?: HistoryProject) {
+  const paths = project?.paths ?? [original]
+  const cwd = paths.includes(original) ? original : paths[0]!
+  if (project && (paths.length > 32 || paths.some(p=>!isAbsolute(p)) || new Set(paths).size !== paths.length ||
+    (paths.length > 1 && cwd !== original && !project.ordered))) throw new Error('Codex 项目目录无效或无法确定主目录，请核对后刷新列表')
+  return {cwd, workspaceRoots:paths.length > 1 ? [cwd,...paths.filter(p=>p !== cwd)] : undefined,
+    originalCwd:cwd === original ? undefined : original, projectName:project?.name || undefined}
 }

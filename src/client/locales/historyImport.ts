@@ -1,7 +1,8 @@
 export const en = {
   "historyImport.blocked": "Unavailable",
   "historyImport.refresh": "Refresh",
-  "historyImport.search": "Search titles, excerpts, projects or IDs",
+  "historyImport.search": "Search titles, excerpts, workspaces, IDs or indexed DSH messages",
+  "historyImport.confirmRoots": "Import with these workspace directories? The first is the working directory.",
   "historyImport.status": "Import status",
   "historyImport.anyStatus": "All states",
   "historyImport.notYet": "Not imported",
@@ -72,7 +73,8 @@ export const en = {
 export const zh = {
   "historyImport.blocked": "暂不可导入",
   "historyImport.refresh": "刷新",
-  "historyImport.search": "搜索标题、提问片段、工作区或会话 ID",
+  "historyImport.search": "搜索标题、片段、工作区、会话 ID 或 DSH 已索引正文",
+  "historyImport.confirmRoots": "确认导入以下工作区目录？第一项为运行目录。",
   "historyImport.status": "导入状态",
   "historyImport.anyStatus": "全部状态",
   "historyImport.notYet": "未导入",

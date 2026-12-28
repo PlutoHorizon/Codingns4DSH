@@ -1,4 +1,4 @@
-import { codexProjects } from './history-projects.js'
+import { codexProjects, projectRoute } from './history-projects.js'
 import { compactBlock, createHandoff } from './codex-handoff.js'
 import { withHistoryFiles } from './history-files.js'
 import {runHistoryImport} from '../../shared/contracts/history-import-runner.js'
@@ -154,16 +154,6 @@ export class HistoryImportService {
         // Keep the original log path separate from the workspace chosen for DSH.
         // Only unbound entries may follow a change in Codex project membership.
         const route = { ...previous }
-        if (!old?.target && agent === 'codex') {
-          route.cwd = previous.originalCwd ?? previous.cwd
-          delete route.originalCwd
-          delete route.projectName
-          if (project && project.path !== route.cwd) {
-            route.originalCwd = route.cwd
-            route.cwd = project.path
-          }
-          if (project?.name) route.projectName = project.name
-        }
         const unavailable = (reason:string) => {
           const {agent,key,title,providerSessionId,modifiedAt} = candidate
           const {cwd,projectName,originalCwd} = route
@@ -173,6 +163,7 @@ export class HistoryImportService {
         if (candidate.unavailable) { unavailable(candidate.unavailable); continue }
         let source: Transcript
         try {
+          if (!old?.target && agent === 'codex') Object.assign(route, projectRoute(previous.originalCwd ?? previous.cwd, project))
           source = await this.reader.resolve(route, signal, result)
           if (route.originalCwd && !old?.target && !(await stat(route.cwd).catch(() => null))?.isDirectory()) throw new Error('Codex 当前项目目录不可用')
         } catch (error) {
@@ -202,7 +193,7 @@ export class HistoryImportService {
         }
         if (!old && ++sourceCount > 10000) throw new Error('历史索引达到 10000 个会话上限')
         if (!old) db.prepare('INSERT INTO sources(key,source) VALUES(?,?)').run(source.key, JSON.stringify(source))
-        else if (!old.target && (route.cwd !== previous.cwd || route.projectName !== previous.projectName)) {
+        else if (!old.target && (route.cwd !== previous.cwd || route.projectName !== previous.projectName || JSON.stringify(route.workspaceRoots) !== JSON.stringify(previous.workspaceRoots))) {
           db.prepare('UPDATE sources SET source=? WHERE key=? AND target IS NULL').run(JSON.stringify(route), candidate.key)
         }
         const { file: _file, root: _root, bases: _bases, legacyOffsetsAt: _legacyOffsetsAt, ...row } = source
@@ -272,7 +263,15 @@ export class HistoryImportService {
     } finally { lease.close() }
   }
 
-  async sync(key: string, requestedTarget: string | undefined, signal?: AbortSignal, cursor: HistoryHashCursor = {}): Promise<HistoryImportResult> {
+  async search(query:string, signal?:AbortSignal) {
+    if (!query.trim() || query.length > 512 || !this.native?.searchHistory) return []
+    const ids = new Set(this.database().prepare('SELECT DISTINCT target FROM sources WHERE target IS NOT NULL LIMIT 10000').all().map(r=>String(r.target)))
+    if (!ids.size) return []
+    const hits = await this.native.searchHistory(query.trim(), [...ids], signal)
+    return [...new Set(hits.filter(id=>ids.has(id)))]
+  }
+
+  async sync(key: string, requestedTarget: string | undefined, signal?: AbortSignal, cursor: HistoryHashCursor = {}, confirmedRoots?: unknown): Promise<HistoryImportResult> {
     signal = signal ? AbortSignal.any([signal,this.lifetime.signal]) : this.lifetime.signal
     if (this.liveTargets.has(this.saved(key).target ?? '')) throw new Error('导入会话正在续接或保存，请稍后同步')
     return withHistoryFiles(() => this.exclusive(key, async () => {
@@ -285,7 +284,9 @@ export class HistoryImportService {
       const source = await this.reader.resolve(previous, signal, cursor)
       if (!saved.target && source.agent === 'codex') {
         const current = codexProjects(source.root, [source.providerSessionId]).get(source.providerSessionId)
-        if ((current?.path ?? source.originalCwd ?? source.cwd) !== source.cwd) throw new Error('Codex 项目目录已改变，请刷新列表后确认导入路径')
+        const route = projectRoute(source.originalCwd ?? source.cwd, current)
+        if (JSON.stringify(confirmedRoots) !== JSON.stringify(route.workspaceRoots) ||
+          JSON.stringify(source.workspaceRoots) !== JSON.stringify(route.workspaceRoots) || route.cwd !== source.cwd) throw new Error('Codex 项目目录已改变，请刷新列表后确认导入路径')
       }
       const snapshot = await this.reader.snapshot(source)
       const offset = saved.dirty ? saved.offset : await this.syncOffset(saved, previous, source, snapshot, signal, cursor)
@@ -303,7 +304,7 @@ export class HistoryImportService {
       }
       if (saved.target && saved.target !== target) throw new Error(`该历史已导入 DSH 会话 ${saved.target}，请打开原会话刷新`)
       return this.registry.withHistoryImport(target, async () => {
-        if (automatic && !saved.target) await this.native?.ensureHistoryWorkspace?.(source.cwd)
+        if (automatic && !saved.target) await this.native?.ensureHistoryWorkspace?.(source.cwd,source.workspaceRoots)
         if (!this.native || await this.native.ensure(target, source.cwd, !saved.target) !== target) throw new Error('无法加载 DSH 目标会话')
         if (!this.native.maintainHistory) throw new Error('DSH 缺少历史维护能力')
         return this.native.maintainHistory(target, async () => {
@@ -381,7 +382,7 @@ export class HistoryImportService {
         if (resolvedTitle && (!saved.target || this.native!.historyTitle?.(target) === source.providerSessionId)) this.native!.renameHistoryTitle?.(target,resolvedTitle)
         if (resolvedTitle && source.title === source.providerSessionId) source.title = resolvedTitle
         await this.native!.flush(target)
-        if (automatic) await this.native!.attachHistoryWorkspace!(target,source.cwd)
+        if (automatic) await this.native!.attachHistoryWorkspace!(target,source.cwd,source.workspaceRoots)
         // Host flush/attachment can yield to external writers. Stable message
         // IDs make retries idempotent even if the host already persisted a page.
         await assertStable()
@@ -421,7 +422,7 @@ export class HistoryImportService {
   }
 
   /** The UI observes this job; closing its panel does not cancel committed work. */
-  startSync(key: string, afterPage: (result: HistoryImportResult) => Promise<void> = async()=>{}) {
+  startSync(key: string, afterPage: (result: HistoryImportResult) => Promise<void> = async()=>{}, confirmedRoots?:unknown) {
     this.saved(key)
     if(this.syncJob?.state==='running') {
       if(this.syncJob.key!==key)throw new Error('另一历史同步任务正在运行，请等待或暂停')
@@ -434,7 +435,7 @@ export class HistoryImportService {
     void (async()=>{
       try {
         const final=await withHistoryFiles(() => runHistoryImport({signal:this.lifetime.signal,paused:()=>this.pauseSync,
-          page:async()=>{const result=await this.sync(key,undefined,this.lifetime.signal,cursor);await afterPage(result);return result},
+          page:async()=>{const result=await this.sync(key,undefined,this.lifetime.signal,cursor,confirmedRoots);await afterPage(result);return result},
           progress:(result,imported)=>{job.result=result;job.imported=imported}}))
         job.state=final.state
       }catch(error){job.state='failed';job.error=error instanceof Error?error.message:String(error)}

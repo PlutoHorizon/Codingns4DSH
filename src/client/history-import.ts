@@ -112,24 +112,39 @@ export function HistoryImportControl(props: { t: CodingNsTranslator; rpc: Coding
       }
     })
   }
-  const sync=(source:string)=>task(async signal=>{
+  const sync=(row:HistoryCandidate)=>task(async signal=>{
+    const workspaceRoots=row.targetSessionId ? undefined : row.workspaceRoots
+    if(workspaceRoots && !window.confirm(t('historyImport.confirmRoots')+'\n\n'+workspaceRoots.join('\n')))return
     setStopping(false)
-    const job=await callCliRpc<HistorySyncJob>(props.rpc,'history/start',{key:source},signal)
+    const job=await callCliRpc<HistorySyncJob>(props.rpc,'history/start',{key:row.key,workspaceRoots},signal)
     await acceptJob(job,signal)
   })
   const pauseJob=()=>task(async signal=>{
     setStopping(true)
     await callCliRpc(props.rpc,'history/pause',{id:jobId},signal)
   })
+  const [hits,setHits]=useState<Set<string>>()
+  const query=filter.trim()
+  useEffect(()=>{
+    setHits(undefined)
+    if(!open || !query || query.length>512 || scanning || !rows.some(row=>row.targetSessionId))return
+    const controller=new AbortController()
+    const timer=setTimeout(()=>{
+      void callCliRpc<string[]>(props.rpc,'history/search',{query},controller.signal)
+        .then(ids=>{if(!controller.signal.aborted)setHits(new Set(ids))})
+        .catch(()=>{}) // Metadata search remains available without the optional DSH index.
+    },300)
+    return ()=>{clearTimeout(timer);controller.abort()}
+  },[open,query,props.rpc,scanning,rows])
   const workspaces=useMemo(()=>historyWorkspaces(rows),[rows])
-  const groups=useMemo(()=>historyWorkspaces(rows.filter(row=>status==='all'||(status==='imported'?!!row.targetSessionId:status==='blocked'?!!row.unavailable:!row.targetSessionId && !row.unavailable)),filter),[rows,status,filter])
-  const counts=new Map(groups.map(g=>[g.cwd,g.rows.length]))
+  const groups=useMemo(()=>historyWorkspaces(rows.filter(row=>status==='all'||(status==='imported'?!!row.targetSessionId:status==='blocked'?!!row.unavailable:!row.targetSessionId && !row.unavailable)),filter,hits),[rows,status,filter,hits])
+  const counts=new Map(groups.map(g=>[g.id,g.rows.length]))
   const matches=groups.flatMap(group=>group.rows).sort((a,b)=>b.modifiedAt-a.modifiedAt||a.key.localeCompare(b.key))
-  const visible=workspace ? groups.find(g=>g.cwd===workspace)?.rows??[] : matches
+  const visible=workspace ? groups.find(g=>g.id===workspace)?.rows??[] : matches
   const warningGroups=historyWarnings(warnings)
   const label=(row:HistoryCandidate)=>row.title!==row.providerSessionId && historyTitle(row.title) ? row.title : t('historyImport.untitled')
   const option=(value:string,title:string)=>h('option',{key:value,value},title)
-  const choose=(path:string,title:string,n:number)=>h('button',{key:path,type:'button',title:path||title,'aria-pressed':workspace===path,onClick:()=>setWorkspace(path)},
+  const choose=(id:string,title:string,n:number,path=id)=>h('button',{key:id,type:'button',title:path||title,'aria-pressed':workspace===id,onClick:()=>setWorkspace(id)},
     h('span',null,title,path&&h('small',{dir:'rtl'},h('bdi',null,path))),h('span',null,n))
   const action = (view: 'discover' | 'imported', label: string, title: string) =>
     h('button', {
@@ -157,7 +172,7 @@ export function HistoryImportControl(props: { t: CodingNsTranslator; rpc: Coding
         h('summary',{style:{cursor:'pointer'}},t('historyImport.warnings',{count:warningGroups.length})),
         ...warningGroups.map(({message,count})=>h('div',{key:message,style:{overflowWrap:'anywhere'}},message,' × ',count))),
       h('div',{className:'cn-h-grid'},
-        h('nav',{'aria-label':t('historyImport.workspaces')},choose('',t('historyImport.workspaces'),matches.length),...workspaces.filter(g=>g.cwd===workspace||counts.has(g.cwd)).map(g=>choose(g.cwd,g.name,counts.get(g.cwd)??0))),
+        h('nav',{'aria-label':t('historyImport.workspaces')},choose('',t('historyImport.workspaces'),matches.length),...workspaces.filter(g=>g.id===workspace||counts.has(g.id)).map(g=>choose(g.id,g.name+(g.rows[0]?.workspaceRoots ? " · "+g.rows[0].workspaceRoots.length : ""),counts.get(g.id)??0,g.cwd))),
         h('div',{className:'cn-h-results',ref:list},
           !visible.length&&h('div',{style:{padding:24,textAlign:'center'}},scanning?t('historyImport.scanning'):scanned?t('historyImport.noMatches'):t('historyImport.empty')),
           ...visible.slice(0,limit).map(row=>h('article',{key:row.key},
@@ -165,12 +180,12 @@ export function HistoryImportControl(props: { t: CodingNsTranslator; rpc: Coding
               h('summary',{title:label(row)},
                 h('span',{className:'cn-h-line'},h('strong',null,label(row)),h('time',null,Number.isFinite(row.modifiedAt)?historyTime(new Date(row.modifiedAt).toISOString()):'')),
                 row.preview&&row.preview!==label(row)&&h('span',{className:'cn-h-preview'},row.preview)),
-              h('div',{className:'cn-h-extra'},row.preview&&h('p',null,row.preview),h('div',null,row.cwd),row.originalCwd&&h('div',null,t('historyImport.originalPath'), ' · ',row.originalCwd),h('code',null,row.providerSessionId),row.unavailable&&h('div',null,row.unavailable))),
+              h('div',{className:'cn-h-extra'},row.preview&&h('p',null,row.preview),...(row.workspaceRoots??[row.cwd]).map(path=>h('div',{key:path},path)),row.originalCwd&&h('div',null,t('historyImport.originalPath'), ' · ',row.originalCwd),h('code',null,row.providerSessionId),row.unavailable&&h('div',null,row.unavailable))),
             h('div',{className:'cn-h-line'},
-              h('small',{title:row.cwd},[row.agent==='codex'?'Codex':row.agent==='antigravity'?'Antigravity':'Claude Code',row.originalCwd?row.cwd:row.cwd.split(/[\\/]/).filter(Boolean).pop()||row.cwd,row.subagent?t('historyImport.child'):'',row.agentCreated?t('historyImport.agentCreated'):'',row.archived?t('historyImport.archived'):'',row.targetSessionId?(row.complete ? t('historyImport.imported') : t('historyImport.partial')):''].filter(Boolean).join(' · ')),
+              h('small',{title:row.cwd},[row.agent==='codex'?'Codex':row.agent==='antigravity'?'Antigravity':'Claude Code',row.originalCwd?row.cwd:row.cwd.split(/[\\/]/).filter(Boolean).pop()||row.cwd,row.workspaceRoots ? '+'+(row.workspaceRoots.length-1) : '',row.subagent?t('historyImport.child'):'',row.agentCreated?t('historyImport.agentCreated'):'',row.archived?t('historyImport.archived'):'',row.targetSessionId?(row.complete ? t('historyImport.imported') : t('historyImport.partial')):''].filter(Boolean).join(' · ')),
               row.agent === 'codex' && row.targetSessionId && row.complete && !row.unavailable && !row.originalCwd && !row.archived && !row.subagent &&
                 h(DshButton, { disabled: busy || syncing || scanning, onClick: () => void compactNew(row) }, t('historyImport.compactNew')),
-              row.unavailable?h('span',{style:{fontSize:12,color:'var(--dsw-alias-state-warning-primary,#a96900)'},title:row.unavailable},t('historyImport.blocked')):h(DshButton,{disabled:busy||syncing||scanning,onClick:()=>void sync(row.key)},(row.targetSessionId ? t('historyImport.sync') : t('historyImport.import')))))),
+              row.unavailable?h('span',{style:{fontSize:12,color:'var(--dsw-alias-state-warning-primary,#a96900)'},title:row.unavailable},t('historyImport.blocked')):h(DshButton,{disabled:busy||syncing||scanning,onClick:()=>void sync(row)},(row.targetSessionId ? t('historyImport.sync') : t('historyImport.import')))))),
           visible.length>limit&&h(DshButton,{onClick:()=>setLimit(n=>n+40)},t('historyImport.more')))),
       h('div',{className:'cn-h-meta'},h('span',{role:'status'},notice||t('historyImport.tip')),
         syncing&&h(DshButton,{disabled:stopping||busy,onClick:()=>void pauseJob()},(stopping ? t('historyImport.stopping') : t('historyImport.pause'))))))

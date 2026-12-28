@@ -735,13 +735,17 @@ export function createCliAdaptersFeature(options: {
             await nativeSessions?.flush(result.sessionId)
             return result
           }
+          case 'history/search': {
+            const query = asRecord(payload)?.query
+            return typeof query === 'string' ? historyImport.search(query,signal) : []
+          }
           case 'history/start': {
             const key=asRecord(payload)?.key
             if(typeof key!=='string'||key.length!==64)throw new Error('无效历史来源')
             return historyImport.startSync(key,async result=>{
               selectExternalModelForSession(dshContext,result.sessionId,registry.getSession(result.sessionId))
               await nativeSessions?.flush(result.sessionId)
-            })
+            },asRecord(payload)?.workspaceRoots)
           }
           case 'history/discover': {
             const p = asRecord(payload)

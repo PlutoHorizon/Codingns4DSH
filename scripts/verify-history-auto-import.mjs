@@ -165,7 +165,7 @@ try{
  for(const f of fixtures){
   const found=await cli('history/discover',{adapterId:f.agent,cursor:0});assert.equal(found.sessions.length,1)
   const key=found.sessions[0].key;assert.equal(found.sessions[0].targetSessionId,undefined)
-  let staleId
+  let staleId,workspaceRoots
   if (!snapshot && f.agent==='codex' && !process.env.CODINGNS_VERIFY_HANDOFF) {
    // Reproduce a failed import leaving an empty DSH session at the previous path.
    staleId='session-'+[key.slice(0,8),key.slice(8,12),key.slice(12,16),key.slice(16,20),key.slice(20,32)].join('-')
@@ -174,12 +174,14 @@ try{
    await mkdir(join(dir,'moved-project'))
    f.cwd=await realpath(join(dir,'moved-project'))
    const db=new DatabaseSync(join(dir,'codex','state_5.sqlite'))
-   db.exec("CREATE TABLE threads(id TEXT PRIMARY KEY,rollout_path TEXT,project_id TEXT); CREATE TABLE projects(id TEXT,name TEXT); CREATE TABLE project_roots(project_id TEXT,path TEXT); INSERT INTO projects VALUES('p','Renamed project')")
+   db.exec("CREATE TABLE threads(id TEXT PRIMARY KEY,rollout_path TEXT,project_id TEXT); CREATE TABLE projects(id TEXT,name TEXT); CREATE TABLE project_roots(project_id TEXT,path TEXT,position INTEGER); INSERT INTO projects VALUES('p','Renamed project')")
    db.prepare("INSERT INTO threads VALUES(?,?,'p')").run(f.id,await realpath(f.path))
-   db.prepare("INSERT INTO project_roots VALUES('p',?)").run(f.cwd)
+   workspaceRoots=[f.cwd,await realpath(original)]
+   workspaceRoots.forEach((path,i)=>db.prepare("INSERT INTO project_roots VALUES('p',?,?)").run(path,i))
    db.close()
    const moved=await cli('history/discover',{adapterId:f.agent,cursor:0})
    assert.equal(moved.sessions[0].cwd,f.cwd)
+   assert.deepEqual(moved.sessions[0].workspaceRoots,workspaceRoots)
    assert.equal(moved.sessions[0].key,key)
   }
   let polls=0
@@ -190,8 +192,8 @@ try{
    while(job.state==='running'&&Date.now()<deadline){job=await cli('history/job',{});polls++;if(job.state==='running')await new Promise(resolve=>setTimeout(resolve,100))}
    assert.equal(job.state,'complete',JSON.stringify(job));return job
   }
-  const job=await cli('history/start',{key})
-  const repeated=await cli('history/start',{key});if(job.state==='running'&&repeated.state==='running')assert.equal(job.id,repeated.id)
+  const job=await cli('history/start',{key,workspaceRoots})
+  const repeated=await cli('history/start',{key,workspaceRoots});if(job.state==='running'&&repeated.state==='running')assert.equal(job.id,repeated.id)
   const full=await finishJob(repeated)
   assert.equal(full.imported,f.expected);const imported=full.result;assert.equal(imported.complete,true)
   if(staleId) assert.notEqual(imported.sessionId,staleId)
@@ -200,11 +202,14 @@ try{
   assert.equal(listed.targetSessionId,imported.sessionId)
   assert.equal(listed.complete,true)
   const workspace=JSON.parse(await readFile(join(dir,'dsh/storages/workspace.json'),'utf8'))
-  assert.equal(Object.values(workspace.tables.workspaces).filter(w=>w.path===f.cwd).length,1)
-  assert.ok(Object.values(workspace.tables.workspaces).some(w=>w.path===f.cwd&&w.sessionIds.includes(imported.sessionId)))
+  const resources=w=>workspace.tables.environments?.[w.defaultEnvironmentId]?.resources?.map(r=>r.path)??[w.path]
+  const same=Object.values(workspace.tables.workspaces).filter(w=>resources(w)[0]===f.cwd)
+  assert.equal(same.length,1)
+  assert.ok(same[0].sessionIds.includes(imported.sessionId))
+  assert.deepEqual(resources(same[0]),workspaceRoots??[f.cwd])
   assert.equal((await cli('history/discover',{adapterId:f.agent,cursor:0})).sessions[0].targetSessionId,imported.sessionId)
-  assert.equal((await finishJob(await cli('history/start',{key}))).imported,0)
-  await appendFile(f.path,JSON.stringify(f.record(2))+'\n');const sync=await finishJob(await cli('history/start',{key}));assert.equal(sync.result.sessionId,imported.sessionId);assert.equal(sync.imported,1)
+  assert.equal((await finishJob(await cli('history/start',{key,workspaceRoots}))).imported,0)
+  await appendFile(f.path,JSON.stringify(f.record(2))+'\n');const sync=await finishJob(await cli('history/start',{key,workspaceRoots}));assert.equal(sync.result.sessionId,imported.sessionId);assert.equal(sync.imported,1)
   const page=await rpc('session/events',{args:{request:{address:{kind:'session',sessionId:imported.sessionId},maxMessages:10000}}});const events=page.records.filter(r=>r.type==='event').map(r=>r.event)
   assert.equal((await cli('session/get',{sessionId:imported.sessionId})).adapterId,f.agent)
   assert.equal(events.filter(e=>e.type==='model/selection').at(-1)?.data.provider,'codingns-cli-'+f.agent)
@@ -227,9 +232,11 @@ try{
     reply=await rpc('session/events',{args:{request:{address:{kind:'session',sessionId:imported.sessionId},maxMessages:100}}})
    } while ((status.offset===sync.result.offset || status.dirty) && Date.now()<until)
    assert.ok(JSON.stringify(reply).includes('resumed-fixture-'+command),JSON.stringify(reply).slice(-1600))
+   const hits=await cli('history/search',{query:'Synthetic resume test'})
+   assert.ok(hits.includes(imported.sessionId), 'native full text index missed '+f.agent)
    assert.equal(status.dirty,0)
    assert.equal(status.offset,(await stat(f.path)).size)
-   assert.equal((await finishJob(await cli('history/start',{key}))).imported,0)
+   assert.equal((await finishJob(await cli('history/start',{key,workspaceRoots}))).imported,0)
    if(f.agent==='codex')assert.equal((await cli('session/get',{sessionId:imported.sessionId})).nativeApprovalMode,'manual')
    if(f.agent==='codex'){
     const sessionId=imported.sessionId
@@ -254,7 +261,7 @@ try{
      }
      ledger.close()
      if(text==='Synthetic quota test')continue
-     assert.equal((await finishJob(await cli('history/start',{key}))).imported,0)
+     assert.equal((await finishJob(await cli('history/start',{key,workspaceRoots}))).imported,0)
      assert.equal((await cli('history/status',{sessionId})).dirty,0)
     }
     console.log('Codex quota failure, retry and duplicate sync passed')
