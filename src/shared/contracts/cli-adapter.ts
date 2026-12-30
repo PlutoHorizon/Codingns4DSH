@@ -438,6 +438,8 @@ export interface CodingNsCliMessage {
   /** DSH 原生消息来源；插件上下文不能被当成人类输入再次发送给外部 Agent。 */
   readonly source?: {
     readonly kind?: string
+    readonly goalId?: string
+    readonly revision?: number
     readonly rpcId?: string
     readonly plugin?: string
     readonly form?: string

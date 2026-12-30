@@ -1,3 +1,5 @@
+import { CodexGoalControl, type Goal } from './codex-goal-control.js'
+import { isHumanUserMessage } from './native-step-input.js'
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
@@ -20,6 +22,8 @@ import { readCodexGoal } from './codex-progress.js'
 import { codexCliCandidates } from './desktop-app-runtime.js'
 
 export interface CodexAppServerDriverOptions {
+  readonly disarmGoal?: (id:string,thread:string)=>void
+  readonly currentGoal?: (id:string)=>Goal|undefined
   readonly now?: () => number
   readonly binaries?: readonly string[]
   readonly sessionRoots?: readonly string[]
@@ -74,6 +78,7 @@ interface CodexLaunchPermission {
 }
 
 interface CodexSession {
+  goals?: CodexGoalControl
   readonly teamToken: string | undefined
   readonly resumeThreadId: string | undefined
   readonly runtimeEnvFingerprint: string
@@ -208,6 +213,12 @@ export class CodexAppServerDriver implements CodingNsCliDriver {
   private cachedBinary: string | null = null
   private binaryFingerprint = ''
   private readonly processes = new Set<JsonRpcProcess>()
+  private readonly disarmGoal: CodexAppServerDriverOptions['disarmGoal']
+  private readonly currentGoal: CodexAppServerDriverOptions['currentGoal']
+  goalChanged(id:string, change:any) {
+    if(change?.kind!=='goal/change') return
+    this.sessions.get(id)?.goals?.change(change.goal,change.operation==='clear')
+  }
   private readonly sessions = new Map<string, CodexSession>()
   private readonly startingSessions = new Map<string, Promise<CodexSession>>()
 
@@ -216,6 +227,8 @@ export class CodexAppServerDriver implements CodingNsCliDriver {
     this.binaries = options.binaries ?? codexCliCandidates()
     this.runSpawnSync = options.spawnSync ?? spawnSync
     this.runSpawn = options.spawn ?? spawn
+    this.disarmGoal = options.disarmGoal
+    this.currentGoal = options.currentGoal
     this.now = options.now ?? Date.now
     const codexHome = options.codexHome ?? process.env.CODEX_HOME ?? join(homedir(), '.codex')
     this.codexHome = codexHome
@@ -935,14 +948,23 @@ export class CodexAppServerDriver implements CodingNsCliDriver {
   /** turn/start 遇到上下文超限时压缩一次并重试，兼容关闭自动压缩的 Codex 配置。 */
   private async startTurn(session: CodexSession, input: CodingNsCliTurnInput): Promise<unknown> {
     await this.prepareSkillInputs(session, input)
+    const source=input.messages?.slice().reverse().find(m=>isHumanUserMessage(m)||m.source?.kind==='goal')?.source
+    const send=()=>{
+      const goal=this.currentGoal?.(input.sessionId)
+      if(source?.kind==='goal' && this.currentGoal && (!goal || goal.id!==source.goalId || goal.revision!==source.revision || goal.phase!=='active' || goal.activation==='disarmed'))
+        throw Error('DSH 目标已暂停或版本已改变')
+      session.goals?.refresh(goal)
+      const request=()=>session.rpc.request('turn/start', codexTurnStartParams(input, session.threadId, session.skills), { signal: input.signal, killOnAbort: false })
+      return session.goals ? session.goals.start(request,readTurnId,source?.kind==='goal') : request()
+    }
     session.performance.beginTurn()
     try {
-      return await session.rpc.request('turn/start', codexTurnStartParams(input, session.threadId, session.skills), { signal: input.signal, killOnAbort: false })
+      return await send()
     } catch (error) {
       if (!isContextWindowError(error)) throw error
       await this.compactThread(session, input)
       session.performance.beginTurn()
-      return session.rpc.request('turn/start', codexTurnStartParams(input, session.threadId, session.skills), { signal: input.signal, killOnAbort: false })
+      return send()
     }
   }
 
@@ -1122,6 +1144,7 @@ export class CodexAppServerDriver implements CodingNsCliDriver {
   /** 中断当前 Codex turn，但保留 app-server 线程。 */
   async interrupt(sessionId: string): Promise<void> {
     const session = this.sessions.get(sessionId)
+    if (session?.goals?.tracking) return session.goals.stop()
     if (session === undefined || session.threadId === '' || session.turnId === null) return
     try { await session.rpc.request('turn/interrupt', { threadId: session.threadId, turnId: session.turnId }, { killOnAbort: false }) }
     catch { /* app-server 可能已经发出 turn/completed */ }
@@ -1302,6 +1325,11 @@ export class CodexAppServerDriver implements CodingNsCliDriver {
       skillsCwd: undefined,
       skills: new Map<string, CodexSkillEntry>(),
     }
+    session.goals=new CodexGoalControl(session,()=>this.sessions.get(input.sessionId)===session,
+      ()=>this.disarmGoal?.(input.sessionId,session.threadId))
+    rpc.addNotificationListener(message=>{
+      session.goals?.observe(message.method,message.params,readTurnId(message),!!session.compacting)
+    })
     this.processes.add(rpc)
     // Codex 目录发生变化时丢弃 Host 侧路径缓存；下一次显式调用会重新读取目录。
     rpc.addNotificationListener((message) => {

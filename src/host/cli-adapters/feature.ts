@@ -309,13 +309,28 @@ export function createCliAdaptersFeature(options: {
       }
       const translation = context.services.sessionTranslation
       // 启动只恢复持久化索引；旧会话在打开时迁移，禁止在首屏扫描全部历史。
+      const codexDriver = new CodexAppServerDriver({computerUse:'auto',currentGoal:id=>{
+        const ctx=context.services.dshContext
+        const agent=asRecord(ctx?.get?.('agents'))?.get(id)
+        return agent ? asRecord(ctx?.get?.('goals'))?.get(agent) : undefined
+      },disarmGoal:(id,thread)=>{
+        try {
+          const config=registry.getSession(id)
+          if(config.adapterId!=='codex' || config.providerSessionId!==thread) return
+          const ctx=context.services.dshContext
+          const agent=asRecord(ctx?.get?.('agents'))?.get(id)
+          const goals=asRecord(ctx?.get?.('goals'))
+          const goal=agent && goals?.get(agent)
+          if(goal?.phase==='active') goals?.pause(agent,{id:goal.id,revision:goal.revision})
+        } catch { console.warn('[codingns4dsh] DSH goal disarm failed',id) }
+      }})
       const registry = options.registry ?? new CodingNsCliAdapterRegistry([
         new CommandCodeDriver({ enableAcp: true }),
         new ClaudeCodeDriver(),
         new KimiCliDriver(),
         new GeminiCliDriver(),
         new PiAgentDriver(),
-        new CodexAppServerDriver({ computerUse: 'auto' }),
+        codexDriver,
         new OpenCodeDriver(),
         new GrokBuildDriver(),
         new MiniMaxCodeDriver(),
@@ -546,6 +561,7 @@ export function createCliAdaptersFeature(options: {
             const sessionId = nativeSessionId(session)
             const eventType = nativeEventType(event)
             if (sessionId === undefined || eventType === undefined) return
+            if (eventType === 'goal/change') codexDriver.goalChanged(sessionId,asRecord(event)?.data)
             if (eventType === 'turn/start' || eventType === 'turn/end') clearDelegationAuthorization(sessionId)
             if (eventType === 'turn/end') void historyImport.afterTurn(sessionId).catch(() => { /* A dirty marker blocks replay until reviewed. */ })
             // 旧会话可能不在启动时的 SessionStore.list() 中，直到用户点击
